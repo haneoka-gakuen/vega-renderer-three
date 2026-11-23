@@ -1,7 +1,9 @@
 import { spatialConfiguration, spatialInputSize } from "@haneoka/render-shaders/three";
 import type { SpatialConfiguration } from "@haneoka/render-shaders/three";
 import type { StoryPhysicalViewport } from "./StoryPhysicalViewport";
+import { StageAdjustment } from "./StageAdjustment";
 import { videoPresentedTime } from "./AdvVideoClock";
+import { seekVideoTime, waitForVideo } from "./AdvVideoWait";
 import { SceneAnimationClock, type SceneAnimationClockSnapshot } from "./SceneAnimationClock";
 import { BackgroundRenderSnapshot } from "./BackgroundRenderSnapshot";
 import { ScreenSpriteRenderer } from "./ScreenSpriteRenderer";
@@ -43,6 +45,9 @@ import {
   mergeAdvRuntime,
   resolveEase,
   tween,
+  applyNativeTimelineSpan,
+  type NativeTimelineSpan,
+  type NativeTimelineSourceWindow,
   type AdvBackgroundEntry,
   type AdvCommand,
   type AdvEffectEntry,
@@ -68,7 +73,12 @@ import {
   type StoryScreenFilterController,
   type StoryScreenFilterProvider,
   type VegaDisposable,
+  type VegaStageAdjustment,
+  type VegaStageMediaClip,
   type StorySceneBackend,
+  type StoryFrameCaptureContext,
+  type StoryStageRaster,
+  type StoryStageRasterFactory,
   type StorySceneBackendContext,
   type StoryScenePreviewOptions,
   type VegaVoiceAnalysisSource,
@@ -121,6 +131,8 @@ import { AdvPostPipeline, type AdvSceneLayer } from "./AdvPostPipeline";
 import type { AdvColorGradingPipelineMode } from "../post/AdvUrpPostProcessor";
 import { advVolumeProfileKey, type AdvVolumeLayer, type UnityVolumeProfile } from "../post/AdvVolumeStack";
 import { StoryCharacter } from "./StoryCharacter";
+import { TimelineAnimatedImage, timelineAnimatedImageType } from "./TimelineAnimatedImage";
+import { TimelinePngMovie } from "./TimelinePngMovie";
 import { sceneTransformMatrix } from "./SceneTransform";
 import { ScreenFilterRunner, type ScreenFilterBounds } from "./ScreenFilterRunner";
 import { UnityParticleEffectController } from "../particles/UnityParticleEffect";
@@ -149,6 +161,7 @@ import {
   type PendingCharacterDoFSet,
   type PendingCharacterLipSync,
   type PendingCharacterLookEvent,
+  type PendingCharacterMotion,
   type PendingCharacterPauseEvent,
   type PendingCharacterPresentation,
   type PendingCharacterRimLightEvent,
@@ -687,6 +700,10 @@ export class ThreeStoryScene implements StorySceneBackend {
   >();
   private readonly screenFilterProvider: StoryScreenFilterProvider | undefined;
   private screenFilterRunner: ScreenFilterRunner | undefined;
+  private readonly adjustments = new Map<
+    string,
+    { layers: Set<StageAdjustment>; render: (target: WebGLRenderTarget) => void }
+  >();
   private readonly screenFilters = new Map<
     string,
     {
@@ -697,8 +714,6 @@ export class ThreeStoryScene implements StorySceneBackend {
   >();
   private readonly filterBoundsMatrix = new Matrix4();
   private readonly filterBoundsPoint = new Vector3();
-  private readonly filterBackground = (target: WebGLRenderTarget) => this.renderScreenFilter("bg-main", target);
-  private readonly filterStage = (target: WebGLRenderTarget) => this.renderScreenFilter("stage-main", target);
   private readonly sceneTargetMatrix = new Matrix4();
   private readonly sceneParentMatrix = new Matrix4();
   private readonly sceneParentInverse = new Matrix4();
@@ -918,16 +933,47 @@ export class ThreeStoryScene implements StorySceneBackend {
     this.screenFilters.set(target, entry);
     return entry;
   }
+  async beginStageAdjustment(adjustment: VegaStageAdjustment, signal?: AbortSignal): Promise<() => void> {
+    const texture = adjustment.maskSource ? await this.acquireTexture(adjustment.maskSource, signal) : undefined;
+    if (this.destroyed || signal?.aborted) {
+      texture?.release();
+      return () => {};
+    }
+    const target = adjustment.target;
+    let entry = this.adjustments.get(target);
+    if (!entry) {
+      entry = { layers: new Set(), render: (texture) => this.renderScreenFilter(target, texture) };
+      this.adjustments.set(target, entry);
+    }
+    const layer = new StageAdjustment(adjustment, texture?.value);
+    const layers = entry.layers;
+    layers.add(layer);
+    return () => {
+      layers.delete(layer);
+      texture?.release();
+      if (!layers.size && this.adjustments.get(target)?.layers === layers) this.adjustments.delete(target);
+    };
+  }
+
+  private screenFilterRender(target: string): ((texture: WebGLRenderTarget) => void) | undefined {
+    const adjustments = this.adjustments.get(target);
+    if (adjustments) return adjustments.render;
+    const filter = this.screenFilter(target);
+    return filter?.controller.active ? filter.render : undefined;
+  }
+
   private renderScreenFilter(target: string, texture: WebGLRenderTarget): void {
     const filter = this.screenFilter(target)?.controller;
-    if (!filter?.active || !this.renderer) return;
+    const adjustments = this.adjustments.get(target);
+    if ((!filter?.active && !adjustments) || !this.renderer) return;
     this.screenFilterRunner ??= new ScreenFilterRunner(this.renderer);
-    this.screenFilterRunner.render(
-      filter,
-      texture,
-      this.renderer.getPixelRatio(),
-      this.screenFilterBounds(target, texture.width, texture.height),
-    );
+    const resolution = this.renderer.getPixelRatio();
+    const bounds = this.screenFilterBounds(target, texture.width, texture.height);
+    if (filter?.active) this.screenFilterRunner.render(filter, texture, resolution, bounds);
+    if (adjustments) {
+      for (const adjustment of adjustments.layers)
+        this.screenFilterRunner.render(adjustment, texture, resolution, bounds);
+    }
   }
   private screenFilterBounds(target: string, width: number, height: number): ScreenFilterBounds | undefined {
     if (target === "stage-main") return undefined;
@@ -1042,7 +1088,8 @@ export class ThreeStoryScene implements StorySceneBackend {
   private spatialConfiguration = spatialConfiguration();
   setSpatialUpscaling(value: SpatialConfiguration): void {
     const next = spatialConfiguration(value);
-    if (next.factor === this.spatialConfiguration.factor && next.sharpness === this.spatialConfiguration.sharpness) return;
+    if (next.factor === this.spatialConfiguration.factor && next.sharpness === this.spatialConfiguration.sharpness)
+      return;
     this.spatialConfiguration = next;
     this.resize();
     this.heldRenderPending = true;
@@ -1101,6 +1148,24 @@ export class ThreeStoryScene implements StorySceneBackend {
     });
   });
   private clockMode: "owned" | "legacy-wall" = "owned";
+  private frameCaptureContext?: StoryFrameCaptureContext;
+  private readonly timelineMedia = new Map<
+    string,
+    {
+      clip: VegaStageMediaClip;
+      element?: HTMLVideoElement;
+      raster?: StoryStageRaster;
+      started: number;
+      close: () => void;
+      sampling?: boolean;
+    }
+  >();
+  private frameCaptureVideo?: {
+    element: HTMLVideoElement;
+    started: number;
+    offset: number;
+    stopAudio: () => void;
+  };
   private sceneClockStarted = false;
   private previousClockHeld = true;
   private heldRenderPending = false;
@@ -1210,6 +1275,10 @@ export class ThreeStoryScene implements StorySceneBackend {
   private cameraShakeWaitNextCycle = false;
   private cameraShakeFadeController: AbortController | null = null;
   private cameraShakeStopPromise: Promise<void> | null = null;
+  private timelineCameraShake?: Omit<NonNullable<AdvStorySceneSeekSnapshot["cameraShake"]["timeline"]>, "age"> & {
+    age: number;
+  };
+  private timelineCameraShakeCycle = -1;
   private commandPostEffect: unknown = null;
   private readonly commandVolumes = new Map<string, CommandVolumeState>();
   private stagePostEffect: UnknownRecord | null = null;
@@ -1458,7 +1527,7 @@ export class ThreeStoryScene implements StorySceneBackend {
     this.mount = mount;
     const canvas = document.createElement("canvas");
     const context = canvas.getContext("webgl2", {
-      alpha: false,
+      alpha: true,
       // Offscreen character buffers select their own capability-probed MSAA.
       antialias: false,
       depth: true,
@@ -1470,12 +1539,12 @@ export class ThreeStoryScene implements StorySceneBackend {
     if (!context) throw new Error("The Three story player requires WebGL2");
     const fieldTargetFormat = detectAdvFieldTargetFormat(context);
     canvas.dataset.advFieldTargetFormat = fieldTargetFormat.precision;
-    this.renderer = new WebGLRenderer({ canvas, context, antialias: false, alpha: false });
+    this.renderer = new WebGLRenderer({ canvas, context, antialias: false, alpha: true });
     this.renderer.outputColorSpace = LinearSRGBColorSpace;
     this.renderer.toneMapping = NoToneMapping;
     this.renderer.autoClear = false;
     canvas.className = "adv-story-canvas adv-story-canvas-three";
-    Object.assign(canvas.style, { display: "block", width: "100%", height: "100%" });
+    Object.assign(canvas.style, { display: "block", width: "100%", height: "100%", background: "black" });
     canvas.addEventListener("webglcontextlost", this.handleContextLost, false);
     canvas.addEventListener("webglcontextrestored", this.handleContextRestored, false);
     mount.appendChild(canvas);
@@ -1956,6 +2025,7 @@ export class ThreeStoryScene implements StorySceneBackend {
     this.cancelAllCharacterModelRecoveries();
     this.sceneUpdateFailureStates.clear();
     this.lifecycleController.abort();
+    for (const layer of this.timelineMedia.values()) layer.close();
     this.snapshotRestoreOwner?.abort();
     this.snapshotRestoreOwner = null;
     this.animationClock.dispose();
@@ -2003,6 +2073,7 @@ export class ThreeStoryScene implements StorySceneBackend {
     this.screenFilterRunner = undefined;
     for (const entry of this.screenFilters.values()) entry.controller.dispose();
     this.screenFilters.clear();
+    this.adjustments.clear();
     this.pipeline = null;
     this.clearRuleTransition();
     this.ruleTransitionPass?.dispose();
@@ -2266,9 +2337,10 @@ export class ThreeStoryScene implements StorySceneBackend {
   ): Promise<SharedTextureLease<Texture>> {
     if (!url) return Promise.reject(new Error("Cannot load an empty ADV texture URL"));
     this.textureCacheKeys.add(url);
-    return this.withTextureRequestSignal(signal, (requestSignal) =>
+    const resource = this.withTextureRequestSignal(signal, (requestSignal) =>
       this.textureCache.acquire(url, requestSignal, kind),
     );
+    return kind === "active" && this.frameCaptureContext ? this.frameCaptureContext.hold(resource) : resource;
   }
 
   private async uploadPreloadedTexture(texture: Texture, signal?: AbortSignal): Promise<void> {
@@ -2442,7 +2514,20 @@ export class ThreeStoryScene implements StorySceneBackend {
     this.targetFrameClock.reset();
   }
 
-  private runTween(options: Parameters<typeof tween>[0]): Promise<void> {
+  private nativeTimelineSpan?: NativeTimelineSpan;
+
+  withNativeTimelineSpan<T>(span: NativeTimelineSpan | undefined, invoke: () => T): T {
+    if (!span) return invoke();
+    const previous = this.nativeTimelineSpan;
+    this.nativeTimelineSpan = span;
+    try {
+      return invoke();
+    } finally {
+      this.nativeTimelineSpan = previous;
+    }
+  }
+
+  private runTween(options: Parameters<typeof tween>[0], span = this.nativeTimelineSpan ?? null): Promise<void> {
     const lifecycleSignal = this.lifecycleController.signal;
     const transitionSignal = this.transitionController.signal;
     const callerSignal = options.signal;
@@ -2458,7 +2543,7 @@ export class ThreeStoryScene implements StorySceneBackend {
       signal: linked.signal,
       ...(this.clockMode === "owned" ? { clock: this.animationClock } : {}),
     };
-    return tween(parameters).finally(() => {
+    return tween(applyNativeTimelineSpan(parameters, span ?? undefined)).finally(() => {
       for (const signal of parents) signal.removeEventListener("abort", abort);
     });
   }
@@ -2548,7 +2633,12 @@ export class ThreeStoryScene implements StorySceneBackend {
 
   capturePreview(options: StoryScenePreviewOptions): string | undefined {
     if (!this.renderer || !this.pipeline || this.destroyed || this.contextLost) return undefined;
+    const resize = options.fullResolution === true && !this.videoCaptureSize;
     try {
+      if (resize) {
+        this.videoCaptureSize = { width: options.width, height: options.height };
+        this.resize();
+      }
       this.render(this.authoredSeconds());
       if (this.renderFailureCount || this.renderer.getContext().isContextLost()) return undefined;
       const source = this.renderer.domElement;
@@ -2561,17 +2651,21 @@ export class ThreeStoryScene implements StorySceneBackend {
       const scale = Math.max(preview.width / source.width, preview.height / source.height);
       const width = source.width * scale;
       const height = source.height * scale;
+      context.fillStyle = "black";
+      context.fillRect(0, 0, preview.width, preview.height);
       context.drawImage(source, (preview.width - width) / 2, (preview.height - height) / 2, width, height);
       return preview.toDataURL(options.format, options.quality);
     } catch {
       return undefined;
+    } finally {
+      if (resize) {
+        this.videoCaptureSize = undefined;
+        this.resize();
+      }
     }
   }
 
-  createVideoCapture(options: { width: number; height: number; fps: number }): {
-    stream: MediaStream;
-    dispose(): void;
-  } {
+  private stageCaptureSurface(options: { width: number; height: number; transparentBackground?: boolean }) {
     if (!this.renderer || this.destroyed || this.contextLost) throw new Error("Stage capture is unavailable");
     const source = this.renderer.domElement,
       canvas = source.ownerDocument.createElement("canvas");
@@ -2580,34 +2674,119 @@ export class ThreeStoryScene implements StorySceneBackend {
     canvas.height = options.height;
     const context = canvas.getContext("2d");
     if (!context) throw new Error("Stage capture is unavailable");
-    let frame = 0,
-      active = true;
-    let stream: MediaStream | undefined;
+    let active = true;
     const dispose = () => {
       if (!active) return;
       active = false;
-      cancelAnimationFrame(frame);
-      for (const track of stream?.getTracks() ?? []) track.stop();
       canvas.width = canvas.height = 1;
       this.videoCaptureSize = undefined;
       this.resize();
     };
-    const draw = () => {
-      if (!active || this.destroyed || this.contextLost) return;
-      this.render(this.authoredSeconds());
-      context.clearRect(0, 0, canvas.width, canvas.height);
+    const capture = () => {
+      if (!active || this.destroyed || this.contextLost) throw new Error("Stage capture is unavailable");
+      const showBackground = this.backgroundField.visible;
+      const showBackdrop = this.backgroundCaptureField.visible;
+      try {
+        if (options.transparentBackground) {
+          this.backgroundField.visible = false;
+          this.backgroundCaptureField.visible = false;
+        }
+        this.render(this.authoredSeconds(), this.monotonicSeconds(), options.transparentBackground);
+      } finally {
+        this.backgroundField.visible = showBackground;
+        this.backgroundCaptureField.visible = showBackdrop;
+      }
+      if (options.transparentBackground) context.clearRect(0, 0, canvas.width, canvas.height);
+      else {
+        context.fillStyle = "black";
+        context.fillRect(0, 0, canvas.width, canvas.height);
+      }
       const scale = Math.min(canvas.width / source.width, canvas.height / source.height),
         width = source.width * scale,
         height = source.height * scale;
       context.drawImage(source, (canvas.width - width) / 2, (canvas.height - height) / 2, width, height);
-      frame = requestAnimationFrame(draw);
     };
     try {
       this.videoCaptureSize = { width: options.width, height: options.height };
       this.resize();
-      draw();
-      stream = canvas.captureStream(options.fps);
-      return { stream, dispose };
+      return { canvas, capture, dispose };
+    } catch (error) {
+      dispose();
+      throw error;
+    }
+  }
+
+  createFrameCapture(
+    options: { width: number; height: number; transparentBackground?: boolean },
+    context: StoryFrameCaptureContext,
+  ) {
+    const surface = this.stageCaptureSurface(options);
+    this.frameCaptureContext = context;
+    return {
+      canvas: surface.canvas,
+      capture: async () => {
+        const media = this.frameCaptureVideo;
+        if (media) await seekVideoTime(media.element, this.frameCaptureMediaTime(media), context.signal);
+        await Promise.all(
+          [...this.timelineMedia].map(async ([id, layer]) => {
+            const elapsed = Math.max(0, context.nowSeconds() - layer.started);
+            const time = layer.clip.offsetSeconds + elapsed * layer.clip.playbackRate;
+            this.overlay?.canvasPass.updateTimelineMediaAppearance(id, elapsed);
+            if (layer.element) {
+              const position = layer.element.loop && layer.element.duration > 0 ? time % layer.element.duration : time;
+              await seekVideoTime(layer.element, position, context.signal);
+              this.overlay?.canvasPass.refreshTimelineMedia(id);
+            } else if (await layer.raster?.sample(time, layer.clip.loop))
+              this.overlay?.canvasPass.refreshTimelineMedia(id);
+          }),
+        );
+        surface.capture();
+      },
+      advance: (deltaSeconds: number) => {
+        if (deltaSeconds <= 0) return;
+        const wallSeconds = this.monotonicSeconds();
+        this.pollSceneResources(wallSeconds);
+        if (!this.sceneClockStarted) {
+          this.sceneClockStarted = true;
+          this.syncProviderClockOwnership();
+        }
+        this.animationClock.step(deltaSeconds, () => this.update(deltaSeconds, wallSeconds));
+      },
+      dispose: () => {
+        this.frameCaptureVideo?.stopAudio();
+        this.frameCaptureVideo = undefined;
+        this.frameCaptureContext = undefined;
+        this.targetFrameClock.reset();
+        surface.dispose();
+      },
+    };
+  }
+
+  createVideoCapture(options: { width: number; height: number; fps: number; transparentBackground?: boolean }) {
+    const surface = this.stageCaptureSurface(options);
+    let frame = 0;
+    let stream: MediaStream | undefined;
+    const dispose = () => {
+      cancelAnimationFrame(frame);
+      for (const track of stream?.getTracks() ?? []) track.stop();
+      surface.dispose();
+    };
+    try {
+      stream = surface.canvas.captureStream(options.fps);
+      const track = stream.getVideoTracks()[0] as CanvasCaptureMediaStreamTrack | undefined;
+      const interval = 1000 / options.fps;
+      let next: number | undefined;
+      const draw = (now: number) => {
+        if (this.destroyed || this.contextLost) return;
+        frame = requestAnimationFrame(draw);
+        next ??= now;
+        if (now + 0.5 < next) return;
+        next += (Math.floor(Math.max(0, now - next) / interval) + 1) * interval;
+        surface.capture();
+        track?.requestFrame?.();
+      };
+      draw(performance.now());
+      return { stream, canvas: surface.canvas, dispose };
     } catch (error) {
       dispose();
       throw error;
@@ -2621,6 +2800,10 @@ export class ThreeStoryScene implements StorySceneBackend {
       this.previousFrameTime = time;
       const wallSeconds = time / 1000;
       this.pollSceneResources(wallSeconds);
+      if (this.frameCaptureContext) {
+        if (this.heldRenderPending || this.characterRenderPrimes.size) this.render(this.authoredSeconds(), wallSeconds);
+        return;
+      }
       if (this.clockMode === "owned" && this.state.playing) this.sceneClockStarted = true;
       const held = this.authoredClockHeld();
       if (held !== this.previousClockHeld) {
@@ -2631,7 +2814,8 @@ export class ThreeStoryScene implements StorySceneBackend {
         if (!held) return;
       }
       if (held) {
-        if (!this.characterRenderPrimes.size && !this.contextRestoreController) this.sampleDisplayFrameInterval(elapsedMs);
+        if (!this.characterRenderPrimes.size && !this.contextRestoreController)
+          this.sampleDisplayFrameInterval(elapsedMs);
         this.targetFrameClock.reset();
         if (this.heldRenderPending || this.characterRenderPrimes.size) this.render(this.authoredSeconds(), wallSeconds);
         return;
@@ -2690,6 +2874,7 @@ export class ThreeStoryScene implements StorySceneBackend {
       this.syncScreenEffects();
     });
     this.runSceneUpdateSubsystem("canvas layers", timeSeconds, () => this.overlay?.update(deltaSeconds));
+    if (!this.frameCaptureContext && this.timelineMedia.size) this.updateTimelineMedia();
     this.runSceneUpdateSubsystem("rule transition", timeSeconds, () => this.ruleTransition.update(deltaSeconds));
     this.runSceneUpdateSubsystem("camera shake", timeSeconds, () => this.updatePersistentCameraShake(deltaSeconds));
     for (const item of this.characterItems.values()) {
@@ -2772,7 +2957,7 @@ export class ThreeStoryScene implements StorySceneBackend {
     }
   }
 
-  private render(timeSeconds: number, wallSeconds = this.monotonicSeconds()): void {
+  private render(timeSeconds: number, wallSeconds = this.monotonicSeconds(), transparentBackground = false): void {
     if (!this.renderer || !this.pipeline) return;
     // A context loss is recoverable by the browser/Three and must not latch a
     // permanent scene fault. Other synchronous renderer/SDK failures are
@@ -2782,7 +2967,7 @@ export class ThreeStoryScene implements StorySceneBackend {
     this.applyTransforms();
     this.commandEffects.syncAnchors();
     this.stageEffects.syncAnchors();
-    const capture = this.pendingStageCapture;
+    const capture = transparentBackground ? null : this.pendingStageCapture;
     // pipeline.beginBackground renders the scene before any character plugin draw, and
     // WebGLRenderer updates both scene and camera matrices there. Explicitly
     // traversing the same trees here duplicated that work every frame; effect
@@ -2796,23 +2981,35 @@ export class ThreeStoryScene implements StorySceneBackend {
           right.sortingOrder - left.sortingOrder ||
           this.characterPriority(left.positionType) - this.characterPriority(right.positionType),
       );
-      const groupCount = this.contextRestoreController ? 0 : this.characterRenderGroups(characters);
+      const canvasPass = this.overlay?.canvasPass;
+      const hasTimelineComposition = canvasPass?.hasTimelineComposition ?? false;
+      const groupCount = this.contextRestoreController
+        ? 0
+        : this.characterRenderGroups(characters, hasTimelineComposition);
       const beginOptions = this.postBeginOptions;
       beginOptions.captureStage = Boolean(capture);
       beginOptions.advBackEffects = this.effectLayer(this.commandAdvBackScene);
-      beginOptions.filterBackground = this.screenFilter("bg-main")?.controller.active
-        ? this.filterBackground
-        : undefined;
+      beginOptions.filterBackground = this.screenFilterRender("bg-main");
       this.pipeline.beginBackground(this.scene, this.camera, beginOptions);
       if (capture && capture.generation === this.stageCaptureGeneration) {
         this.stageCaptureAlpha = 1;
         this.pendingStageCapture = null;
         capture.resolve(capture.generation);
       }
-      this.pipeline.compositeStageCapture(this.stageCaptureAlpha);
+      if (!transparentBackground) this.pipeline.compositeStageCapture(this.stageCaptureAlpha);
       if (this.screenEffects.size) this.pipeline.renderBackgroundOverlay(this.renderScreenBackground);
+      let compositedThrough = -Infinity;
       for (let groupIndex = 0; groupIndex < groupCount; groupIndex += 1) {
         const group = this.characterRenderGroupPool[groupIndex]!;
+        if (hasTimelineComposition) {
+          const order = -group.items[0]!.sortingOrder;
+          if (order > compositedThrough) {
+            this.pipeline.renderBackgroundOverlay((target) =>
+              canvasPass?.renderTimelineComposition(target, compositedThrough, order),
+            );
+            compositedThrough = order;
+          }
+        }
         const frame = this.pipeline.beginCharacterGroup(group.settings);
         for (const item of group.items) {
           this.characterProjection(item, this.renderMvp);
@@ -2858,6 +3055,10 @@ export class ThreeStoryScene implements StorySceneBackend {
         }
         this.pipeline.finishCharacterGroup(group.settings);
       }
+      if (hasTimelineComposition)
+        this.pipeline.renderBackgroundOverlay((target) =>
+          canvasPass?.renderTimelineComposition(target, compositedThrough, Infinity),
+        );
       if (!this.contextRestoreController) this.renderCharacterPrimes(timeSeconds);
       const finishOptions = this.postFinishOptions;
       finishOptions.timeSeconds = timeSeconds;
@@ -2866,7 +3067,7 @@ export class ThreeStoryScene implements StorySceneBackend {
       finishOptions.commandEffects = this.effectLayer(this.commandAdvFrontScene);
       finishOptions.uiEffects = this.effectLayer(this.commandUiScene);
       finishOptions.beforePostProcessing = this.screenEffects.size ? this.renderScreenForeground : undefined;
-      finishOptions.filterStage = this.screenFilter("stage-main")?.controller.active ? this.filterStage : undefined;
+      finishOptions.filterStage = this.screenFilterRender("stage-main");
       this.pipeline.finish(finishOptions);
       this.overlay?.render(finishOptions.frameStamp);
       this.ruleTransitionPass?.render(this.ruleTransition.renderState);
@@ -3200,15 +3401,15 @@ export class ThreeStoryScene implements StorySceneBackend {
     for (const item of [...this.characterModelRecoveryStates.keys()]) this.cancelCharacterModelRecovery(item);
   }
 
-  private characterRenderGroups(characters: readonly StoryCharacter[]): number {
+  private characterRenderGroups(characters: readonly StoryCharacter[], splitByLayer: boolean): number {
     let groupCount = 0;
     for (const item of characters) {
       if (item.alpha <= 0.0001) continue;
       const blur = Math.max(0, item.blurIntensity);
       const globalTransform = this.screenFilterProvider ? undefined : this.readSceneTransform("stage-main")?.current;
       const transform = this.screenFilterProvider ? undefined : this.readSceneTransform(item.target)?.current;
-      const filter = this.screenFilter(item.target);
-      const filterTarget = filter?.controller.active ? item.target : undefined;
+      const filter = this.screenFilterRender(item.target);
+      const filterTarget = filter ? item.target : undefined;
       const alpha = clamp(item.alpha * (globalTransform?.alpha ?? 1) * (transform?.alpha ?? 1));
       if (alpha <= 0.0001) continue;
       const brightness = Math.max(
@@ -3218,6 +3419,7 @@ export class ThreeStoryScene implements StorySceneBackend {
       const previous = groupCount > 0 ? this.characterRenderGroupPool[groupCount - 1]! : undefined;
       if (
         previous &&
+        (!splitByLayer || previous.items[0]?.sortingOrder === item.sortingOrder) &&
         previous.settings.filterTarget === filterTarget &&
         unityApproximately(previous.settings.blur, blur) &&
         unityApproximately(previous.settings.alpha, alpha) &&
@@ -3235,7 +3437,7 @@ export class ThreeStoryScene implements StorySceneBackend {
         }
         group.settings.blur = blur;
         group.settings.filterTarget = filterTarget;
-        group.settings.filter = filterTarget ? filter!.render : undefined;
+        group.settings.filter = filter;
         group.settings.alpha = alpha;
         group.settings.brightness = brightness;
         group.settings.radiusMax = Math.max(0, this.fieldRendererState.blurRadiusMax);
@@ -4883,6 +5085,7 @@ export class ThreeStoryScene implements StorySceneBackend {
   async placeCharacter(cmd: AdvCommand, positionType: number, duration = 0, _noWait = false): Promise<void> {
     const target = String(cmd.targetName || cmd.targets?.[0]?.target || "");
     if (!target) return;
+    const span = cmd.nativeTimelineSpan;
     // Background seek-index compilation must not allocate GPU models. Keep a
     // complete controller record keyed by the same TargetName+AssetIndex
     // identity used by the renderer cache, including hidden Out controllers.
@@ -5027,7 +5230,7 @@ export class ThreeStoryScene implements StorySceneBackend {
         model.setPaused(false);
         model.setMotionSpeed(this.playbackSpeedRate);
       });
-      cached.alpha = duration > 0 ? 0 : 1;
+      cached.alpha = duration > 0 ? 0 : (span?.to ?? 1);
       // A renderer-ready preload can still be in flight when no-wait
       // Motion/Expression/Lip/Angle/Look/lighting commands arrive. Consume the
       // complete pending presentation, not only the two animation names.
@@ -5049,17 +5252,20 @@ export class ThreeStoryScene implements StorySceneBackend {
         pendingWorld?.token === token.target
           ? this.moveCharacterToWorld(target, pendingWorld.position, pendingWorld.positionType, 0, 6)
           : transitionTo
-            ? this.moveCharacterToWorld(target, transitionTo, cached.positionType, remainingDuration, 6)
+            ? this.withNativeTimelineSpan(span, () =>
+                this.moveCharacterToWorld(target, transitionTo, cached.positionType, remainingDuration, 6),
+              )
             : Promise.resolve();
       const pendingAlphaOwnsFade = this.characterAlphaOperations.get(target) !== alphaOperationAtStart;
       if (duration > 0 && !pendingAlphaOwnsFade) {
-        if (startRaw >= 1) cached.alpha = 1;
+        if (startRaw >= 1) cached.alpha = span?.to ?? 1;
         await Promise.all([
           startRaw >= 1
             ? Promise.resolve(true)
             : this.fadeCharacterLifecycle(cached, 0, 1, remainingDuration, {
                 delayFrames: fadeStartedAt == null ? undefined : 0,
                 startRaw,
+                span,
               }),
           layoutMove,
         ]);
@@ -5111,6 +5317,7 @@ export class ThreeStoryScene implements StorySceneBackend {
     // A later command may already have removed/replaced the item while this
     // outer async continuation was waiting to resume.
     if (!this.isCharacterLoadCurrent(target, token) || this.characterItems.get(target) !== item) return;
+    if (span && duration <= 0) item.alpha = span.to;
     // AdvFieldRenderPass.RegisterCharacterEntry stores the controller's Unity
     // world-position z once, then OrderByDescending uses that value before the
     // position-priority tie breaker.
@@ -5130,19 +5337,22 @@ export class ThreeStoryScene implements StorySceneBackend {
       pendingWorld?.token === token.target
         ? this.moveCharacterToWorld(target, pendingWorld.position, pendingWorld.positionType, 0, 6)
         : transitionTo
-          ? this.moveCharacterToWorld(target, transitionTo, item.positionType, remainingDuration, 6)
+          ? this.withNativeTimelineSpan(span, () =>
+              this.moveCharacterToWorld(target, transitionTo, item.positionType, remainingDuration, 6),
+            )
           : Promise.resolve();
     const pendingAlphaOwnsFade = this.characterAlphaOperations.get(target) !== alphaOperationAtStart;
     if (duration > 0 && !pendingAlphaOwnsFade) {
       // A newer Out/replacement owns cleanup after it cancels this position's
       // fade. The obsolete In continuation must never release mid-fade.
-      if (startRaw >= 1) item.alpha = 1;
+      if (startRaw >= 1) item.alpha = span?.to ?? 1;
       await Promise.all([
         startRaw >= 1
           ? Promise.resolve(true)
           : this.fadeCharacterLifecycle(item, 0, 1, remainingDuration, {
               delayFrames: fadeStartedAt == null ? undefined : 0,
               startRaw,
+              span,
             }),
         layoutMove,
       ]);
@@ -5198,17 +5408,26 @@ export class ThreeStoryScene implements StorySceneBackend {
     // command carries the command's explicit value (including -1); otherwise
     // the default Show motion/expression must also be applied immediately.
     if (activeMotionName) {
-      const fadeInSeconds = hasPausedMotion
-        ? (pending.activeMotion?.fadeInSeconds ?? defaultFadeInSeconds)
-        : (pending.motion?.fadeInSeconds ?? defaultFadeInSeconds);
+      const request = hasPausedMotion ? pending.activeMotion : pending.motion;
+      const fadeInSeconds = request?.fadeInSeconds ?? defaultFadeInSeconds;
       item.currentMotionName = activeMotionName;
       item.currentMotionFadeInSeconds = fadeInSeconds;
-      this.invokeCharacterModel(item, "play initial motion", false, (model) =>
-        model.playMotion(activeMotionName, fadeInSeconds),
-      );
+      if (request?.sourceWindow) {
+        const age = pending.paused
+          ? 0
+          : Math.max(0, this.authoredSeconds() - (request.queuedAtSeconds ?? this.authoredSeconds()));
+        this.playModelMotion(item, activeMotionName, fadeInSeconds, {
+          ...request.sourceWindow,
+          offsetSeconds: request.sourceWindow.offsetSeconds + age * request.sourceWindow.playbackRate,
+        });
+      } else {
+        this.invokeCharacterModel(item, "play initial motion", false, (model) =>
+          model.playMotion(activeMotionName, fadeInSeconds),
+        );
+      }
     }
     if (hasPausedMotion && motionName && pending.motion) {
-      item.pendingPausedMotion = { name: motionName, fadeInSeconds: pending.motion.fadeInSeconds };
+      item.pendingPausedMotion = { ...pending.motion, name: motionName };
     }
     if (activeExpressionName) {
       const fadeInSeconds = hasPausedExpression
@@ -5239,8 +5458,8 @@ export class ThreeStoryScene implements StorySceneBackend {
     if (activeLoop) {
       item.parameterLoopName = activeLoop.name;
       this.invokeCharacterModel(item, "prime parameter loop", undefined, (model) => {
-        if (activeLoop.name) model.playParameterLoopMotion?.(activeLoop.name, activeLoop.fadeSeconds);
-        else model.stopParameterLoopMotion?.(activeLoop.fadeSeconds);
+        if (activeLoop.name) model.playParameterLoopMotion?.(activeLoop.name, activeLoop.fadeSeconds, activeLoop.sourceWindow);
+        else model.stopParameterLoopMotion?.(activeLoop.fadeSeconds, activeLoop.sourceWindow);
       });
     }
     if (pending.paused != null) {
@@ -5251,8 +5470,8 @@ export class ThreeStoryScene implements StorySceneBackend {
       const loop = pending.parameterLoop;
       item.parameterLoopName = loop.name;
       this.invokeCharacterModel(item, "prime paused parameter loop", undefined, (model) => {
-        if (loop.name) model.playParameterLoopMotion?.(loop.name, loop.fadeSeconds);
-        else model.stopParameterLoopMotion?.(loop.fadeSeconds);
+        if (loop.name) model.playParameterLoopMotion?.(loop.name, loop.fadeSeconds, loop.sourceWindow);
+        else model.stopParameterLoopMotion?.(loop.fadeSeconds, loop.sourceWindow);
       });
     }
     this.invokeCharacterModel(item, "prime initial frame", undefined, (model) =>
@@ -5401,9 +5620,15 @@ export class ThreeStoryScene implements StorySceneBackend {
   }
 
   async removeCharacter(target: string, duration = 0): Promise<boolean> {
+    const span = this.nativeTimelineSpan;
+    const remainsVisible = !!span && span.to < 1;
     if (this.seekIndexCompilationActive) {
       const item = this.logicalCharacterByTarget(target);
       if (!item) return false;
+      if (remainsVisible) {
+        item.alpha *= 1 - span!.to;
+        return true;
+      }
       item.visible = false;
       item.alpha = 0;
       item.paused = false;
@@ -5421,7 +5646,7 @@ export class ThreeStoryScene implements StorySceneBackend {
     }
     const wasPending = this.pendingCharacterPlacements.has(target) || this.stagedCharacterItems.has(target);
     const logicalShadow = this.logicalCharacterByTarget(target);
-    if (logicalShadow) {
+    if (logicalShadow && !remainsVisible) {
       logicalShadow.visible = false;
       logicalShadow.alpha = 0;
     }
@@ -5432,8 +5657,9 @@ export class ThreeStoryScene implements StorySceneBackend {
       this.cancelCharacterOwnedTweens(target);
       return wasPending;
     }
-    const owns = await this.fadeCharacterLifecycle(item, item.alpha, 0, duration);
+    const owns = await this.fadeCharacterLifecycle(item, item.alpha, 0, duration, { span });
     if (!owns || this.characterItems.get(target) !== item) return false;
+    if (remainsVisible) return true;
     // AdvOut keeps Angle/Look running through FadeOutCharacterAsync. Hide then
     // unregisters only the renderer entry; the loader's controller survives.
     this.cancelCharacterOwnedTweens(target);
@@ -5526,19 +5752,20 @@ export class ThreeStoryScene implements StorySceneBackend {
     from: number,
     to: number,
     duration: number,
-    resumed: { readonly delayFrames?: number; readonly startRaw?: number } = {},
+    resumed: { readonly delayFrames?: number; readonly startRaw?: number; readonly span?: NativeTimelineSpan } = {},
   ): Promise<boolean> {
     const transitionSignal = this.transitionController.signal;
     if (!this.ownsCharacterTransition(transitionSignal)) return false;
     const parents = [this.lifecycleController.signal, transitionSignal];
+    const span = resumed.span ?? this.nativeTimelineSpan;
     const cancel = (): void => this.characterFadeCoordinator.cancel(item.positionType);
     for (const parent of parents) parent.addEventListener("abort", cancel, { once: true });
     try {
       const completed = await this.characterFadeCoordinator.fade(item.positionType, {
-        from,
-        to,
+        from: span ? lerp(from, to, span.from) : from,
+        to: span ? lerp(from, to, span.to) : to,
         duration,
-        delayFrames: resumed.delayFrames,
+        delayFrames: span ? 0 : resumed.delayFrames,
         startRaw: resumed.startRaw,
         setAlpha: (alpha) => {
           if (this.ownsCharacterTransition(transitionSignal)) item.alpha = alpha;
@@ -5548,13 +5775,16 @@ export class ThreeStoryScene implements StorySceneBackend {
         },
         tween: (seconds, update) =>
           this.ownsCharacterTransition(transitionSignal)
-            ? this.runTween({
-                duration: seconds,
-                signal: transitionSignal,
-                update: (progress) => {
-                  if (this.ownsCharacterTransition(transitionSignal)) update(progress);
+            ? this.runTween(
+                {
+                  duration: seconds,
+                  signal: transitionSignal,
+                  update: (progress) => {
+                    if (this.ownsCharacterTransition(transitionSignal)) update(progress);
+                  },
                 },
-              })
+                null,
+              )
             : Promise.resolve(),
       });
       return completed && this.ownsCharacterTransition(transitionSignal);
@@ -5649,7 +5879,39 @@ export class ThreeStoryScene implements StorySceneBackend {
     for (const group of this.characterRenderGroupPool) group.items.length = 0;
   }
 
-  playMotionForTarget(target: string, motionName = "", motionFadeIn = -1, expectedIdentity?: string): void {
+  private readonly timelineMotionRates = new WeakMap<StoryCharacter, number>();
+
+  private playModelMotion(
+    item: StoryCharacter,
+    name: string,
+    fadeIn: number | undefined,
+    window?: NativeTimelineSourceWindow,
+  ): void {
+    const rate = window?.playbackRate ?? 1;
+    if (window) this.timelineMotionRates.set(item, rate);
+    else this.timelineMotionRates.delete(item);
+    this.invokeCharacterModel(item, `play motion ${name}`, false, (model) => {
+      model.setMotionSpeed(window ? 1 : this.playbackSpeedRate);
+      const started = model.playMotion(name, fadeIn);
+      if (started && window && window.offsetSeconds > 0) {
+        const seconds = window.offsetSeconds;
+        const frames = Math.min(2160, Math.ceil(seconds * 60));
+        const parameters = this.characterParameterFrame(item, model);
+        model.update(0, parameters);
+        for (let frame = 0; frame < frames; frame++) model.update(seconds / frames, parameters);
+      }
+      if (window) model.setMotionSpeed(rate * this.playbackSpeedRate);
+      return started;
+    });
+  }
+
+  playMotionForTarget(
+    target: string,
+    motionName = "",
+    motionFadeIn = -1,
+    expectedIdentity?: string,
+    sourceWindow?: NativeTimelineSourceWindow,
+  ): void {
     if (this.seekIndexCompilationActive) {
       const logical = this.logicalCharacterByTarget(target, expectedIdentity);
       if (!logical || !logical.visible || !this.hasCharacterPresentationResource(logical.entry, "motions", motionName))
@@ -5684,15 +5946,13 @@ export class ThreeStoryScene implements StorySceneBackend {
         this.recordCharacterPresentation(target, { kind: "motion", name: motionName });
         // The provider keeps one pending motion slot while paused; the
         // latest command replaces the earlier request and plays on Resume.
-        item.pendingPausedMotion = { name: motionName, fadeInSeconds: motionFadeIn };
+        item.pendingPausedMotion = { name: motionName, fadeInSeconds: motionFadeIn, sourceWindow };
         return;
       }
       this.recordCharacterPresentation(target, { kind: "motion", name: motionName });
       item.currentMotionName = motionName;
       item.currentMotionFadeInSeconds = motionFadeIn;
-      this.invokeCharacterModel(item, `play motion ${motionName}`, false, (model) =>
-        model.playMotion(motionName, motionFadeIn),
-      );
+      this.playModelMotion(item, motionName, motionFadeIn, sourceWindow);
       return;
     }
     // Before browser CharacterIn has produced a controller, use the prepared
@@ -5703,7 +5963,11 @@ export class ThreeStoryScene implements StorySceneBackend {
     const token = this.selectedPendingCharacterToken(target);
     const pendingIdentity = placement?.identity;
     if (token != null && (!expectedIdentity || pendingIdentity === expectedIdentity)) {
-      this.pendingCharacterCommands.queueMotion(target, token, { name: motionName, fadeInSeconds: motionFadeIn });
+      this.pendingCharacterCommands.queueMotion(target, token, {
+        name: motionName,
+        fadeInSeconds: motionFadeIn,
+        ...(sourceWindow ? { sourceWindow, queuedAtSeconds: this.authoredSeconds() } : {}),
+      });
     }
   }
 
@@ -5788,8 +6052,11 @@ export class ThreeStoryScene implements StorySceneBackend {
     );
   }
 
-  playParameterLoopForTarget(target: string, motionName: string, fadeIn = 0, expectedIdentity?: string): void {
-    const event = { kind: "loop" as const, name: motionName, fadeSeconds: fadeIn, atSeconds: this.authoredSeconds() };
+  playParameterLoopForTarget(
+    target: string, motionName: string, fadeIn = 0, expectedIdentity?: string, sourceWindow?: NativeTimelineSourceWindow,
+  ): void {
+    const event = { kind: "loop" as const, name: motionName, fadeSeconds: fadeIn, atSeconds: this.authoredSeconds(),
+      ...(sourceWindow ? { sourceWindow } : {}) };
     if (this.seekIndexCompilationActive) {
       const logical = this.logicalCharacterByTarget(target, expectedIdentity);
       if (!logical || !logical.visible || !this.hasCharacterPresentationResource(logical.entry, "motions", motionName))
@@ -5827,12 +6094,15 @@ export class ThreeStoryScene implements StorySceneBackend {
       item,
       `play parameter loop ${motionName}`,
       false,
-      (model) => model.playParameterLoopMotion?.(motionName, fadeIn) ?? false,
+      (model) => model.playParameterLoopMotion?.(motionName, fadeIn, sourceWindow) ?? false,
     );
   }
 
-  stopParameterLoopForTarget(target: string, fadeOut?: number, expectedIdentity?: string): void {
-    const event = { kind: "loop" as const, name: "", fadeSeconds: fadeOut ?? 0, atSeconds: this.authoredSeconds() };
+  stopParameterLoopForTarget(
+    target: string, fadeOut?: number, expectedIdentity?: string, sourceWindow?: NativeTimelineSourceWindow,
+  ): void {
+    const event = { kind: "loop" as const, name: "", fadeSeconds: fadeOut ?? 0, atSeconds: this.authoredSeconds(),
+      ...(sourceWindow ? { sourceWindow } : {}) };
     if (this.seekIndexCompilationActive) {
       const logical = this.logicalCharacterByTarget(target, expectedIdentity);
       if (!logical) return;
@@ -5853,7 +6123,7 @@ export class ThreeStoryScene implements StorySceneBackend {
     this.recordParameterLoopEvent(item, event);
     item.parameterLoopName = "";
     this.invokeCharacterModel(item, "stop parameter loop", false, (model) => {
-      model.stopParameterLoopMotion?.(fadeOut);
+      model.stopParameterLoopMotion?.(fadeOut, sourceWindow);
       return true;
     });
   }
@@ -5934,7 +6204,7 @@ export class ThreeStoryScene implements StorySceneBackend {
     if (item) {
       item.paused = paused;
       this.recordParameterLoopEvent(item, loopEvent);
-      let motion: { name: string; fadeInSeconds?: number } | null = null;
+      let motion: PendingCharacterMotion | null = null;
       let expression: { name: string; fadeInSeconds?: number } | null = null;
       if (!paused) {
         item.harmonicTime = 0;
@@ -5953,9 +6223,10 @@ export class ThreeStoryScene implements StorySceneBackend {
       }
       this.invokeCharacterModel(item, paused ? "pause" : "resume", undefined, (model) => {
         model.setPaused(paused);
-        if (motion) model.playMotion(motion.name, motion.fadeInSeconds);
+        if (motion && !motion.sourceWindow) model.playMotion(motion.name, motion.fadeInSeconds);
         if (expression) model.playExpression(expression.name, expression.fadeInSeconds);
       });
+      if (motion?.sourceWindow) this.playModelMotion(item, motion.name, motion.fadeInSeconds, motion.sourceWindow);
       return;
     }
     const token = this.selectedPendingCharacterToken(target);
@@ -6047,7 +6318,7 @@ export class ThreeStoryScene implements StorySceneBackend {
     for (const item of controllers) {
       if (changed) this.recordParameterLoopEvent(item, { kind: "speed", rate: next, atSeconds });
       this.invokeCharacterModel(item, "set playback speed", undefined, (model) =>
-        model.setMotionSpeed(this.playbackSpeedRate),
+        model.setMotionSpeed(this.playbackSpeedRate * (this.timelineMotionRates.get(item) ?? 1)),
       );
     }
   }
@@ -6184,6 +6455,7 @@ export class ThreeStoryScene implements StorySceneBackend {
         resolve(owner);
       };
       this.pendingStageCapture = { generation, resolve: resolveCapture };
+      if (this.frameCaptureContext) this.heldRenderPending = true;
       signal?.addEventListener("abort", onAbort, { once: true });
     });
   }
@@ -6191,6 +6463,7 @@ export class ThreeStoryScene implements StorySceneBackend {
   async fadeStageCapture(duration: number, owner: number, signal?: AbortSignal): Promise<boolean> {
     if (owner !== this.stageCaptureGeneration) return false;
     const from = this.stageCaptureAlpha;
+    const span = this.nativeTimelineSpan;
     await this.runTween({
       duration,
       signal,
@@ -6201,7 +6474,7 @@ export class ThreeStoryScene implements StorySceneBackend {
     });
     if (owner !== this.stageCaptureGeneration) return false;
     if (signal?.aborted) return false;
-    this.resetStageCapture(owner);
+    if (!span || span.to >= 1) this.resetStageCapture(owner);
     return true;
   }
 
@@ -6517,7 +6790,7 @@ export class ThreeStoryScene implements StorySceneBackend {
     this.syncPostPipeline();
   }
 
-  changeStageParticleEffects(index = 0): void {
+  changeStageParticleEffects(index = 0, sourceWindow?: NativeTimelineSourceWindow): void {
     const stage = record(this.state.stage);
     const groups = Array.isArray(stage.particleEffectGroups)
       ? stage.particleEffectGroups
@@ -6533,16 +6806,18 @@ export class ThreeStoryScene implements StorySceneBackend {
         : null;
     this.state.stageParticleEffects = selected;
     const effects = Array.isArray(record(selected).effects) ? (record(selected).effects as unknown[]) : [];
+    const rate = sourceWindow?.playbackRate ?? 1;
     effects.forEach((rawEffect, effectIndex) => {
       const effect = record(rawEffect);
       const runtime = effect.runtime as AdvEffectEntry["runtime"];
       if (!runtime) return;
       const key = `stage:${requestedIndex}:${effectIndex}`;
       this.stageParticleKeys.add(key);
-      void this.stageEffects
-        .play(key, runtime as unknown as UnityEffectRuntimeDefinition, {
-          simulationSpeed: 1,
-        })
+      const operation = this.stageEffects.play(key, runtime as unknown as UnityEffectRuntimeDefinition, {
+        simulationSpeed: rate,
+        initialSeconds: (sourceWindow?.offsetSeconds ?? 0) / rate,
+      });
+      void (this.frameCaptureContext ? this.frameCaptureContext.hold(operation) : operation)
         .catch((error) => {
           if (!this.state.error) this.state.error = error instanceof Error ? error.message : String(error);
         });
@@ -6606,6 +6881,7 @@ export class ThreeStoryScene implements StorySceneBackend {
   ): Promise<void> {
     const pass = this.overlay?.canvasPass;
     if (!still?.url || !pass) return;
+    const span = this.nativeTimelineSpan;
     const generation = ++this.stillGeneration;
     const key = this.stillKey(still),
       operation = ++this.stillOperationSerial;
@@ -6619,7 +6895,7 @@ export class ThreeStoryScene implements StorySceneBackend {
         this.fadeStillLayer(key, 0, seconds, operation),
         this.fadeStillView(0, 0, seconds, generation),
       ]);
-      if (owns()) {
+      if (owns() && (!span || span.to >= 1)) {
         pass.hideStill(key);
         this.state.still = pass.topStill;
       }
@@ -6631,10 +6907,12 @@ export class ThreeStoryScene implements StorySceneBackend {
     this.overlay?.setStillAnimationIndex(animationIndex);
     this.state.still = pass.topStill;
     const shade = clamp(overlayAlpha);
-    await Promise.all([
-      this.fadeStillLayer(key, clamp(stillAlpha), seconds, operation),
-      this.fadeStillView(shade === 0 ? 1 : null, shade, seconds, generation),
-    ]);
+    await this.withNativeTimelineSpan(span, () =>
+      Promise.all([
+        this.fadeStillLayer(key, clamp(stillAlpha), seconds, operation),
+        this.fadeStillView(shade === 0 ? 1 : null, shade, seconds, generation),
+      ]),
+    );
   }
 
   private async fadeStillView(
@@ -6688,8 +6966,8 @@ export class ThreeStoryScene implements StorySceneBackend {
     this.overlay?.setFrameOpacity(resolvedKey, alpha, slide);
   }
 
-  playFrameAnimation(frame: AdvFrameEntry, key: string): void {
-    this.overlay?.canvasPass.playFrameAnimation(key, frame);
+  playFrameAnimation(frame: AdvFrameEntry, key: string, window?: NativeTimelineSourceWindow): void {
+    this.overlay?.canvasPass.playFrameAnimation(key, frame, window);
   }
 
   clearFrameOverlay(key?: string): void {
@@ -6720,6 +6998,7 @@ export class ThreeStoryScene implements StorySceneBackend {
     duration: number,
     fadeOut: boolean,
   ): Promise<void> {
+    const span = this.nativeTimelineSpan;
     const source = firstString(rule.texture, rule.maskTexture);
     if (!source) return;
     const version = ++this.ruleTransitionVersion;
@@ -6747,16 +7026,17 @@ export class ThreeStoryScene implements StorySceneBackend {
       curve: rule.easingCurve,
       useGradient: Boolean(rule.gradient),
       fadeOut,
+      ...(span ? { span } : {}),
     });
     previousTextureLease?.release();
     await completion;
-    if (!fadeOut && this.ruleTransitionTextureLease === textureLease) {
+    if (!fadeOut && (!span || span.to >= 1) && this.ruleTransitionTextureLease === textureLease) {
       this.ruleTransitionTextureLease = null;
       textureLease.release();
     }
     if (this.destroyed || version !== this.ruleTransitionVersion) return;
     this.state.cover.color = color;
-    this.state.cover.opacity = fadeOut ? 1 : 0;
+    this.state.cover.opacity = fadeOut ? (span?.to ?? 1) : 1 - (span?.to ?? 1);
   }
 
   private clearRuleTransition(): void {
@@ -6795,6 +7075,132 @@ export class ThreeStoryScene implements StorySceneBackend {
     this.overlay?.canvasPass.setVideoLayout(layout);
   }
 
+  async beginStageMediaClip(
+    id: string,
+    clip: VegaStageMediaClip,
+    signal?: AbortSignal,
+    createRaster?: StoryStageRasterFactory,
+  ): Promise<() => void> {
+    const pass = this.overlay?.canvasPass;
+    if (!pass) throw new Error("Media layers are unavailable in this renderer");
+    this.timelineMedia.get(id)?.close();
+    const controller = new AbortController();
+    const frame = this.frameCaptureContext;
+    const abort = () => controller.abort();
+    this.lifecycleController.signal.addEventListener("abort", abort, { once: true });
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted || this.lifecycleController.signal.aborted) abort();
+    let element: HTMLVideoElement | undefined;
+    let raster: StoryStageRaster | undefined;
+    let release: (() => void) | undefined;
+    let remove: (() => void) | undefined;
+    let closed = false;
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      if (this.timelineMedia.get(id)?.close === close) this.timelineMedia.delete(id);
+      controller.abort();
+      signal?.removeEventListener("abort", abort);
+      this.lifecycleController.signal.removeEventListener("abort", abort);
+      remove?.();
+      void Promise.resolve(raster?.dispose()).catch((error: unknown) => {
+        if (!this.destroyed) this.state.error = error instanceof Error ? error.message : String(error);
+      });
+      if (element) {
+        element.pause();
+        element.removeAttribute("src");
+        element.load();
+      }
+      release?.();
+    };
+    const load = async () => {
+      const imageType = clip.mediaKind === "image" ? timelineAnimatedImageType(clip.source) : undefined;
+      const quickTime =
+        clip.mediaKind === "video" && /^(?:data:video\/quicktime[;,])|\.(?:mov|qt)(?:[?#]|$)/iu.test(clip.source);
+      if (createRaster) {
+        const viewport = this.videoCaptureSize ?? this.state.viewport;
+        raster = await createRaster(
+          { width: viewport.width * clip.width, height: viewport.height * clip.height },
+          controller.signal,
+        );
+      } else if (quickTime || (imageType && typeof ImageDecoder === "function")) {
+        const bytes = await (this.resources.loadSharedBytes?.(clip.source, controller.signal) ??
+          this.resources.load(clip.source, controller.signal));
+        raster = quickTime ? TimelinePngMovie.open(bytes) : await TimelineAnimatedImage.open(bytes, imageType!);
+      }
+      controller.signal.throwIfAborted();
+      await raster?.sample(clip.offsetSeconds, clip.loop);
+      if (clip.mediaKind === "video" && !raster) {
+        const source = await this.resources.resolveRenderable(clip.source, controller.signal);
+        release = source.release;
+        controller.signal.throwIfAborted();
+        element = document.createElement("video");
+        element.playsInline = true;
+        element.preload = "auto";
+        element.muted = true;
+        element.loop = clip.loop === true;
+        element.playbackRate = clip.playbackRate;
+        element.src = source.url;
+        await waitForVideo(element, "loadeddata", controller.signal);
+        const position =
+          element.loop && element.duration > 0 ? clip.offsetSeconds % element.duration : clip.offsetSeconds;
+        await seekVideoTime(element, position, controller.signal);
+      }
+      remove = await pass.addTimelineMedia(id, clip, element ?? raster?.canvas, controller.signal);
+      controller.signal.throwIfAborted();
+      this.timelineMedia.set(id, {
+        clip,
+        element,
+        raster,
+        started: frame?.nowSeconds() ?? this.authoredSeconds(),
+        close,
+      });
+      if (element && !frame && !this.state.paused) await element.play();
+    };
+    try {
+      await (frame ? frame.hold(load()) : load());
+      return close;
+    } catch (error) {
+      close();
+      if (error instanceof Error && error.name === "AbortError" && signal?.aborted) return () => {};
+      throw error;
+    }
+  }
+
+  timelineSubtitleText(): readonly string[] {
+    return [...this.timelineMedia.values()]
+      .sort((left, right) => right.clip.order - left.clip.order)
+      .flatMap(({ raster }) => {
+        const text = raster?.subtitleText?.();
+        return text ? [text] : [];
+      });
+  }
+
+  private updateTimelineMedia(): void {
+    const now = this.authoredSeconds();
+    for (const [id, layer] of this.timelineMedia) {
+      const elapsed = Math.max(0, now - layer.started);
+      this.overlay?.canvasPass.updateTimelineMediaAppearance(id, elapsed);
+      if (!layer.raster || layer.sampling) continue;
+      layer.sampling = true;
+      const seconds = layer.clip.offsetSeconds + elapsed * layer.clip.playbackRate;
+      void layer.raster
+        .sample(seconds, layer.clip.loop)
+        .then((updated) => {
+          if (updated && this.timelineMedia.get(id) === layer) this.overlay?.canvasPass.refreshTimelineMedia(id);
+        })
+        .catch((error: unknown) => {
+          if (this.timelineMedia.get(id) === layer) {
+            layer.close();
+            this.state.error = error instanceof Error ? error.message : String(error);
+          }
+        })
+        .finally(() => {
+          layer.sampling = false;
+        });
+    }
+  }
+
   async showVideo(
     videoInfo: AdvVideoEntry | string,
     fadeIn = 0,
@@ -6806,24 +7212,38 @@ export class ThreeStoryScene implements StorySceneBackend {
     this.videoPlaybackFailed = false;
     const generation = this.sceneGeneration;
     const overlay = this.overlay;
+    const frameCapture = this.frameCaptureContext;
+    this.frameCaptureVideo?.stopAudio();
+    this.frameCaptureVideo = undefined;
     const previousSource = this.activeVideoSource();
     const source =
       typeof videoInfo === "string" ? videoInfo : firstString(videoInfo.playableUrl, videoInfo.src, videoInfo.url);
     overlay?.canvasPass.setVideoLayout(this.state.video.layout);
     if (source) this.retainPendingVideoSource(source);
     try {
-      const renderable = source ? await this.resolveEpisodeVideoRenderable(source, signal) : undefined;
-      const video = await overlay?.showVideo(
-        videoInfo,
-        playbackRate,
-        signal,
-        renderable?.url,
-        startSeconds,
-        () => this.state.paused,
-      );
+      const load = async () => {
+        const renderable = source ? await this.resolveEpisodeVideoRenderable(source, signal) : undefined;
+        return overlay?.showVideo(
+          videoInfo,
+          playbackRate,
+          signal,
+          renderable?.url,
+          startSeconds,
+          () => this.state.paused || !!frameCapture,
+        );
+      };
+      const video = await (frameCapture ? frameCapture.hold(load()) : load());
       if (this.destroyed || generation !== this.sceneGeneration || signal?.aborted || this.overlay !== overlay) return;
       if (!video) return;
       if (this.state.paused) video.pause();
+      if (frameCapture) {
+        this.frameCaptureVideo = {
+          element: video,
+          started: frameCapture.nowSeconds(),
+          offset: startSeconds,
+          stopAudio: video.muted ? () => {} : frameCapture.playVideoAudio(source, startSeconds, video.playbackRate),
+        };
+      }
       Object.assign(this.state.video, {
         visible: true,
         src: source,
@@ -6866,6 +7286,8 @@ export class ThreeStoryScene implements StorySceneBackend {
 
   async hideVideo(fadeOut = 0): Promise<void> {
     if (fadeOut > 0) await this.fadeVideo(0, fadeOut);
+    this.frameCaptureVideo?.stopAudio();
+    this.frameCaptureVideo = undefined;
     this.overlay?.clearVideo();
     this.videoPlaybackFailed = false;
     Object.assign(this.state.video, {
@@ -6883,6 +7305,11 @@ export class ThreeStoryScene implements StorySceneBackend {
   videoClock(): { mediaTime: number; paused: boolean; ended: boolean; failed: boolean } | undefined {
     const video = this.overlay?.videoElement;
     if (!video || !this.state.video.src) return undefined;
+    const media = this.frameCaptureVideo;
+    if (media?.element === video) {
+      const mediaTime = this.frameCaptureMediaTime(media);
+      return { mediaTime, paused: false, ended: mediaTime >= video.duration, failed: !!video.error };
+    }
     return {
       mediaTime: videoPresentedTime(video),
       paused: video.paused,
@@ -6891,7 +7318,22 @@ export class ThreeStoryScene implements StorySceneBackend {
     };
   }
 
+  private frameCaptureMediaTime(media: NonNullable<ThreeStoryScene["frameCaptureVideo"]>): number {
+    const elapsed = (this.frameCaptureContext?.nowSeconds() ?? media.started) - media.started;
+    return Math.min(media.element.duration, media.offset + Math.max(0, elapsed) * media.element.playbackRate);
+  }
+
   setVideoPaused(paused: boolean): void {
+    if (this.frameCaptureContext) return;
+    for (const [id, layer] of this.timelineMedia)
+      if (layer.element) {
+        if (paused) layer.element.pause();
+        else if (!layer.element.ended)
+          void layer.element.play().catch((error: unknown) => {
+            if (!this.destroyed && !this.state.paused && this.timelineMedia.get(id) === layer)
+              this.state.error = error instanceof Error ? error.message : String(error);
+          });
+      }
     const video = this.overlay?.videoElement;
     if (!video || !this.state.video.src) return;
     if (paused) {
@@ -6922,10 +7364,18 @@ export class ThreeStoryScene implements StorySceneBackend {
   }
 
   waitVideoEnded(signal?: AbortSignal): Promise<void> {
+    if (this.frameCaptureContext && this.frameCaptureVideo) {
+      const media = this.frameCaptureVideo;
+      return this.frameCaptureContext.wait(
+        (media.element.duration - this.frameCaptureMediaTime(media)) / media.element.playbackRate,
+        signal,
+      );
+    }
     return this.overlay?.waitVideoEnded(signal) || Promise.resolve();
   }
 
   async setCommandPostEffect(profile: AdvPostEffectEntry | string | unknown, fade = 0): Promise<void> {
+    const span = this.nativeTimelineSpan;
     const volumeProfile =
       typeof profile === "string"
         ? ({ name: profile, effectName: profile } satisfies UnityVolumeProfile)
@@ -6959,11 +7409,12 @@ export class ThreeStoryScene implements StorySceneBackend {
         this.syncPostVolumeLayers();
       },
     });
-    if (child.version === version) child.weight = target;
+    if (child.version === version && (!span || span.to >= 1)) child.weight = target;
     this.syncPostVolumeLayers();
   }
 
   async clearCommandPostEffects(fade = 0): Promise<void> {
+    const span = this.nativeTimelineSpan;
     const transitions = [...this.commandVolumes.values()].map(async (child) => {
       const from = child.weight;
       const version = ++child.version;
@@ -6977,7 +7428,7 @@ export class ThreeStoryScene implements StorySceneBackend {
           this.syncPostVolumeLayers();
         },
       });
-      if (child.version === version) child.weight = 0;
+      if (child.version === version && (!span || span.to >= 1)) child.weight = 0;
     });
     await Promise.all(transitions);
     this.commandPostEffect = null;
@@ -7187,6 +7638,7 @@ export class ThreeStoryScene implements StorySceneBackend {
       positionType?: number;
       targetName?: string;
       canvasLayers?: readonly unknown[];
+      sourceWindow?: NativeTimelineSourceWindow;
     } = {},
   ): Promise<void> {
     const key = firstString(options.targetName, effect?.name, "adv-command-effect");
@@ -7225,12 +7677,15 @@ export class ThreeStoryScene implements StorySceneBackend {
           : route.phase === "advFront"
             ? this.characterField
             : null;
-    await this.commandEffects.play(key, effect.runtime as unknown as UnityEffectRuntimeDefinition, {
-      simulationSpeed: state.simulationSpeed,
+    const rate = options.sourceWindow?.playbackRate ?? 1;
+    const play = this.commandEffects.play(key, effect.runtime as unknown as UnityEffectRuntimeDefinition, {
+      simulationSpeed: state.simulationSpeed * rate,
+      initialSeconds: (options.sourceWindow?.offsetSeconds ?? 0) / rate,
       anchor,
       sortingOrderOverride: route.sortingOrder,
       targetScene: this.commandEffectScene(route),
     });
+    await (this.frameCaptureContext ? this.frameCaptureContext.hold(play) : play);
   }
 
   isCommandEffectPlaying(key: string): boolean {
@@ -7252,6 +7707,7 @@ export class ThreeStoryScene implements StorySceneBackend {
   }
 
   seekSnapshotSafety(): SeekSnapshotSafety {
+    if (this.timelineMedia.size) return { safe: false, reason: "video-active" };
     if (this.destroyed || !this.renderer) return { safe: false, reason: "scene-not-ready" };
     if (this.contextLost || this.contextRestoreController) return { safe: false, reason: "webgl-context-restoring" };
     if (this.characterModelRecoveryStates.size) return { safe: false, reason: "character-model-recovering" };
@@ -7281,7 +7737,7 @@ export class ThreeStoryScene implements StorySceneBackend {
     ) {
       return { safe: false, reason: "transient-shake-active" };
     }
-    if (this.cameraShakeMode === "stopping") {
+    if (this.cameraShakeMode === "stopping" && !this.timelineCameraShake) {
       return { safe: false, reason: "camera-shake-stopping" };
     }
     for (const item of new Set(this.cachedCharacterControllers.values())) {
@@ -7402,6 +7858,7 @@ export class ThreeStoryScene implements StorySceneBackend {
         cycleSeconds: this.cameraShakeCycleSeconds,
         vibrato: this.cameraShakeVibrato,
         randomness: this.cameraShakeRandomness,
+        ...(this.timelineCameraShake ? { timeline: clonePlain(this.timelineCameraShake) } : {}),
       },
       fieldRendererState: clonePlain(this.fieldRendererState),
       postEffect: clonePlain(this.state.postEffect),
@@ -7557,7 +8014,13 @@ export class ThreeStoryScene implements StorySceneBackend {
       }
       Object.assign(this.cameraState, clonePlain(snapshot.cameraState));
       Object.assign(this.fieldRendererState, clonePlain(snapshot.fieldRendererState));
-      if (snapshot.cameraShake.enabled) {
+      if (snapshot.cameraShake.timeline) {
+        this.cameraShakeStrength = snapshot.cameraShake.strength;
+        this.cameraShakeCycleSeconds = snapshot.cameraShake.cycleSeconds;
+        this.cameraShakeVibrato = snapshot.cameraShake.vibrato;
+        this.cameraShakeRandomness = snapshot.cameraShake.randomness;
+        this.restoreTimelineCameraShake(clonePlain(snapshot.cameraShake.timeline));
+      } else if (snapshot.cameraShake.enabled) {
         await this.enableCameraShake(
           snapshot.cameraShake.strength,
           snapshot.cameraShake.cycleSeconds,
@@ -10054,6 +10517,7 @@ export class ThreeStoryScene implements StorySceneBackend {
     vibrato: number,
     randomness: number,
     fadeOut: boolean,
+    seed?: string,
   ): Promise<void> {
     // Each native target owns its own tween. A new Shake stops only a selected
     // target; disjoint layers from an earlier command continue independently.
@@ -10061,8 +10525,13 @@ export class ThreeStoryScene implements StorySceneBackend {
     this.resetCommandShake(kind);
     const controller = new AbortController();
     this.commandShakeControllers.set(kind, controller);
+    const deterministicSeed = { value: 0x9e3779b9 };
+    if (seed !== undefined) {
+      for (const character of `${seed}/${kind}`)
+        deterministicSeed.value = Math.imul(deterministicSeed.value ^ character.charCodeAt(0), 16777619);
+    }
     const path = createAdvDotweenShakePath({
-      duration,
+      duration: this.nativeTimelineSpan?.sourceDurationSeconds ?? duration,
       strength,
       vibrato,
       randomness,
@@ -10070,6 +10539,7 @@ export class ThreeStoryScene implements StorySceneBackend {
       // AdvFieldBase receives Vector3(strength, strength, 0), while the two
       // UI views use DOShakeAnchorPos's scalar/ignore-Z overload.
       vectorBased: kind === "background" || kind === "character",
+      ...(seed !== undefined ? { random: () => nextRandom(deterministicSeed) } : {}),
     });
     return this.runTween({
       duration,
@@ -10113,23 +10583,24 @@ export class ThreeStoryScene implements StorySceneBackend {
     randomness: number,
     fadeOut: boolean,
     layers?: number[],
+    seed?: string,
   ): Promise<void> {
     // CanvasLayers.Count == 0 is the native all-supported-layers branch.
     const layerSet = new Set((layers?.length ? layers : [0, 2, 7, 9]).map(Number));
     const tasks: Promise<void>[] = [];
     if (layerSet.has(0)) {
-      tasks.push(this.shakeScene("background", fieldStrength, duration, vibrato, randomness, fadeOut));
+      tasks.push(this.shakeScene("background", fieldStrength, duration, vibrato, randomness, fadeOut, seed));
     }
     if (layerSet.has(2)) {
-      tasks.push(this.shakeScene("character", fieldStrength, duration, vibrato, randomness, fadeOut));
+      tasks.push(this.shakeScene("character", fieldStrength, duration, vibrato, randomness, fadeOut, seed));
     }
     // AdvShakeCommand routes CanvasLayer.Still and CanvasLayer.Talk to their
     // independent UIAdvWidget shake targets. Other DOM layers are untouched.
     if (layerSet.has(7)) {
-      tasks.push(this.shakeScene("still", uiStrength, duration, vibrato, randomness, fadeOut));
+      tasks.push(this.shakeScene("still", uiStrength, duration, vibrato, randomness, fadeOut, seed));
     }
     if (layerSet.has(9)) {
-      tasks.push(this.shakeScene("talk", uiStrength, duration, vibrato, randomness, fadeOut));
+      tasks.push(this.shakeScene("talk", uiStrength, duration, vibrato, randomness, fadeOut, seed));
     }
     return Promise.all(tasks).then(() => undefined);
   }
@@ -10150,6 +10621,7 @@ export class ThreeStoryScene implements StorySceneBackend {
     this.cameraShakeFadeController = null;
     cameraController?.abort();
     this.cameraShakeStopPromise = null;
+    this.timelineCameraShake = undefined;
     this.cameraShake = { x: 0, y: 0 };
     this.cameraShakeMode = "idle";
     this.cameraShakeCycleElapsed = 0;
@@ -10179,6 +10651,8 @@ export class ThreeStoryScene implements StorySceneBackend {
     vibrato: number,
     randomness: number,
     fadeDuration: number,
+    window?: NativeTimelineSourceWindow,
+    seed?: string,
   ): Promise<void> {
     const fadeSeconds = Math.max(0, finite(fadeDuration));
     // An already-Playing Enable is ignored, but Stopping is interruptible: a
@@ -10189,6 +10663,15 @@ export class ThreeStoryScene implements StorySceneBackend {
       return;
     }
     const startup = this.cameraShakeMode === "stopping" ? { ...this.cameraShake } : { x: 0, y: 0 };
+    if (seed !== undefined) {
+      this.cameraShakeStrength = Math.max(0, finite(strength));
+      this.cameraShakeCycleSeconds = Math.max(0.001, finite(shakeDuration, 1));
+      this.cameraShakeVibrato = Math.max(1, finite(vibrato, 2));
+      this.cameraShakeRandomness = finite(randomness, 60);
+      await this.playTimelineCameraShake(seed, startup, false, fadeSeconds, window);
+      return;
+    }
+    this.timelineCameraShake = undefined;
     this.cameraShakeFadeController?.abort();
     this.cameraShakeStopPromise = null;
     const controller = new AbortController();
@@ -10213,8 +10696,14 @@ export class ThreeStoryScene implements StorySceneBackend {
     }
   }
 
-  async disableCameraShake(fadeDuration: number): Promise<void> {
+  async disableCameraShake(fadeDuration: number, window?: NativeTimelineSourceWindow, seed?: string): Promise<void> {
     if (this.cameraShakeMode === "idle") return;
+    if (seed !== undefined || this.timelineCameraShake) {
+      const identity = seed ?? `${this.timelineCameraShake!.seed}/stop`;
+      const fade = seed !== undefined ? fadeDuration : fadeDuration * this.playbackSpeedRate;
+      await this.playTimelineCameraShake(identity, { ...this.cameraShake }, true, fade, window);
+      return;
+    }
     if (this.cameraShakeMode === "stopping") {
       await this.cameraShakeStopPromise;
       return;
@@ -10258,6 +10747,72 @@ export class ThreeStoryScene implements StorySceneBackend {
     await task;
   }
 
+  private restoreTimelineCameraShake(state: NonNullable<ThreeStoryScene["timelineCameraShake"]>): void {
+    this.cameraShakeFadeController?.abort();
+    this.cameraShakeFadeController = null;
+    this.cameraShakeStopPromise = null;
+    this.timelineCameraShake = state;
+    this.timelineCameraShakeCycle = -1;
+    this.cameraShakeMode = state.stopping ? "stopping" : "playing";
+    this.updateTimelineCameraShake(0);
+  }
+
+  private async playTimelineCameraShake(
+    seed: string,
+    origin: Vec2,
+    stopping: boolean,
+    fade: number,
+    window?: NativeTimelineSourceWindow,
+  ): Promise<void> {
+    const age = window?.offsetSeconds ?? 0;
+    const rate = window?.playbackRate ?? 1;
+    this.restoreTimelineCameraShake({ seed: hashSeed(seed), origin, stopping, fade, age, rate });
+    const duration = stopping ? this.cameraShakeStopTime(fade) : fade;
+    const remaining = Math.max(0, duration - age) / rate;
+    const wait = this.replayCommandDuration(
+      Math.min(remaining, window?.durationSeconds ?? remaining) / this.playbackSpeedRate,
+    );
+    await this.runTween({ duration: wait });
+  }
+
+  private cameraShakeStopTime(fade: number): number {
+    return this.cameraShakeCycleSeconds * Math.max(1, Math.ceil(fade / this.cameraShakeCycleSeconds));
+  }
+
+  private updateTimelineCameraShake(delta: number): void {
+    const state = this.timelineCameraShake!;
+    state.age += delta * state.rate * this.playbackSpeedRate;
+    if (state.stopping && state.age >= this.cameraShakeStopTime(state.fade)) {
+      this.timelineCameraShake = undefined;
+      this.cameraShakeMode = "idle";
+      this.cameraShake = { x: 0, y: 0 };
+      this.cameraShakePath = null;
+      return;
+    }
+    const cycleLength = this.cameraShakeCycleSeconds + (state.stopping ? 0 : 1 / 60);
+    const cycle = Math.floor(state.age / cycleLength);
+    if (cycle !== this.timelineCameraShakeCycle) {
+      const random = { value: hashSeed(`${state.seed}/${cycle}`) };
+      this.timelineCameraShakeCycle = cycle;
+      this.cameraShakePath = createAdvDotweenShakePath({
+        duration: this.cameraShakeCycleSeconds,
+        strength: this.cameraShakeStrength,
+        vibrato: this.cameraShakeVibrato,
+        randomness: this.cameraShakeRandomness,
+        fadeOut: false,
+        vectorBased: true,
+        random: () => nextRandom(random),
+      });
+    }
+    const offset = sampleAdvDotweenShake(
+      this.cameraShakePath!,
+      clamp((state.age - cycle * cycleLength) / this.cameraShakeCycleSeconds),
+    );
+    const fade = state.fade > 0 ? clamp(state.age / state.fade) : 1;
+    const weight = state.stopping ? 1 - fade : fade;
+    this.cameraShake = { x: (state.origin.x + offset.x) * weight, y: (state.origin.y + offset.y) * weight };
+  }
+
   private beginPersistentCameraShakeCycle(startup: Vec2): void {
     this.cameraShakeCycleStart = { ...startup };
     this.cameraShakeCycleElapsed = 0;
@@ -10273,6 +10828,10 @@ export class ThreeStoryScene implements StorySceneBackend {
   }
 
   private updatePersistentCameraShake(deltaSeconds: number): void {
+    if (this.timelineCameraShake) {
+      this.updateTimelineCameraShake(Math.max(0, finite(deltaSeconds)));
+      return;
+    }
     if (this.cameraShakeMode === "idle") {
       this.cameraShake = { x: 0, y: 0 };
       return;

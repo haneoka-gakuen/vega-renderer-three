@@ -1379,6 +1379,7 @@ function geometryFromUnityMesh(definition: UnityMeshDefinition | undefined): Buf
 
 export interface UnityParticleEffectPlayOptions {
   simulationSpeed?: number;
+  initialSeconds?: number;
   anchor?: Object3D | null;
   /** AdvEffectCommand.SetSortOrder is absolute, not an authored-order bias. */
   sortingOrderOverride?: number;
@@ -1770,6 +1771,14 @@ export class UnityParticleEffectController {
     effect.play(options);
     if (options.parent) options.parent.add(effect.root);
     else (options.targetScene ?? this.scene).add(effect.root);
+    const initial = Math.max(0, finite(options.initialSeconds ?? 0));
+    const frames = Math.min(3600, Math.ceil(initial * 60));
+    for (let frame = 0; frame < frames && !effect.complete; frame++) effect.update(initial / frames);
+    if (effect.complete) {
+      effect.dispose();
+      this.onNaturalComplete?.(key);
+      return;
+    }
     this.effects.set(key, { key, effect });
   }
 

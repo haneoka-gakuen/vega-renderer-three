@@ -1,7 +1,10 @@
+import { TimelineMediaEffects } from "./TimelineMediaEffects";
+import { sampleTimelineMedia } from "./TimelineMediaAnimation";
 import { ScopedRenderTargetSampling } from "../post/ScopedRenderTargetSampling";
 import type { StoryDrawingBufferExtent } from "./StoryPhysicalViewport";
 import {
   AddEquation,
+  CanvasTexture,
   Color,
   CustomBlending,
   DoubleSide,
@@ -34,6 +37,7 @@ import {
 } from "three";
 import {
   computeAdvFrameBandLayout,
+  stageMediaOpacity,
   resolveStoryFrameLayout,
   resolveStoryCanvasScale,
   StoryStillAnimator,
@@ -45,6 +49,8 @@ import {
   type StoryCanvasCamera,
   type StoryFrameLayoutProvider,
   type StoryFrameNode,
+  type VegaStageMediaClip,
+  type NativeTimelineSourceWindow,
 } from "@haneoka/vega/renderer-kit";
 import { AdvRainFrameRenderer, type AdvRainFrameSnapshot } from "./AdvRainFrameRenderer";
 import { AdvFrameParticles } from "./AdvFrameParticles";
@@ -77,7 +83,7 @@ attribute vec3 position; attribute vec2 uv;
 uniform vec2 uViewport; uniform vec2 uNativePixelPerCss; uniform vec4 uRect; uniform vec4 uCrop; uniform vec2 uOffset;
 uniform mat3 uTransform;
 uniform int uNativeEnabled; uniform mat4 uNativeTransform; uniform mat4 uNativeProjection; uniform vec3 uNativeParams;
-varying vec2 vUv; varying vec2 vQuadUv;
+varying vec2 vUv; varying vec2 vQuadUv; varying vec2 vStageUv;
 void main(){ vec2 p=(uTransform*vec3(uRect.xy+vec2(position.x+0.5,0.5-position.y)*uRect.zw,1.0)).xy+uOffset;
 if(uNativeEnabled!=0){
  vec2 local=uRect.xy+vec2(position.x+0.5,0.5-position.y)*uRect.zw;
@@ -85,6 +91,7 @@ if(uNativeEnabled!=0){
  vec3 world=vec3(nativePoint.xy*uNativeParams.x+vec2(uOffset.x,-uOffset.y)*uNativePixelPerCss*uNativeParams.y,-uNativeParams.z-nativePoint.z*uNativeParams.x);
  gl_Position=uNativeProjection*vec4(world,1.0);
 }else{gl_Position=vec4(2.0*p.x/uViewport.x-1.0,1.0-2.0*p.y/uViewport.y,0.0,1.0);}
+vStageUv=vec2(.5+.5*gl_Position.x/gl_Position.w,.5-.5*gl_Position.y/gl_Position.w);
 vQuadUv=uv; vUv=uCrop.xy+uv*uCrop.zw; }`;
 const fragment = `precision highp float;
 uniform sampler2D uTexture; uniform vec4 uColor; uniform int uTextured; uniform vec2 uTileRepeat;
@@ -171,6 +178,15 @@ interface FrameView {
   ready?: Promise<FrameView>;
   operation: number;
   elapsed: number;
+  timelineRate?: number;
+}
+
+interface TimelineMediaView {
+  view: ImageView;
+  clip: VegaStageMediaClip;
+  appearance: VegaStageMediaClip;
+  effects?: ReturnType<TimelineMediaEffects["apply"]>;
+  texture?: Texture | undefined;
 }
 
 interface LayerTransactionEntry {
@@ -196,6 +212,8 @@ export interface CanvasStillSnapshot {
 export class AdvCanvasPass {
   private readonly scene = new Scene();
   private readonly cameraScene = new Scene();
+  private readonly timelineCompositionScenes = new Map<number, Scene>();
+  private timelineCompositionOrders: number[] = [];
   private readonly screenScene = new Scene();
   private readonly post: AdvUrpPostProcessor;
   private readonly screenGeometry = new PlaneGeometry(2, 2);
@@ -237,6 +255,8 @@ export class AdvCanvasPass {
   private readonly views = new Set<ImageView>();
   private readonly frames = new Map<string, FrameView>();
   private readonly stills = new Map<string, FrameView>();
+  private mediaEffects?: TimelineMediaEffects;
+  private readonly timelineMedia = new Map<string, TimelineMediaView>();
   private readonly pending = new Set<FrameView>();
   private readonly layerTransactions = new Map<CanvasLayerTransaction, LayerTransactionState>();
   private readonly layerOperations = new WeakMap<Map<string, FrameView>, Map<string, number>>();
@@ -510,6 +530,129 @@ export class AdvCanvasPass {
     this.opacity(this.video, value);
     this.opacity(this.videoBackground, this.videoLayout?.background && this.videoTexture ? value : 0);
   }
+
+  async addTimelineMedia(
+    id: string,
+    clip: VegaStageMediaClip,
+    element?: HTMLVideoElement | HTMLCanvasElement,
+    signal?: AbortSignal,
+  ): Promise<() => void> {
+    const order = 29 + (0.75 * clip.order) / (Math.abs(clip.order) + 1);
+    let parent = this.cameraScene;
+    if (clip.compositeWithActors) {
+      parent = this.timelineCompositionScenes.get(clip.order) ?? new Scene();
+      if (!this.timelineCompositionScenes.has(clip.order)) {
+        this.timelineCompositionScenes.set(clip.order, parent);
+        this.timelineCompositionOrders = [...this.timelineCompositionScenes.keys()].sort((a, b) => a - b);
+      }
+    }
+    const view = this.image(order, parent);
+    const texture = element instanceof HTMLVideoElement ? new VideoTexture(element) : element ? new CanvasTexture(element) : undefined;
+    const appearance = sampleTimelineMedia(clip, 0);
+    const layer: TimelineMediaView = { view, clip, appearance, texture };
+    this.timelineMedia.set(id, layer);
+    const remove = () => {
+      layer.effects?.dispose();
+      layer.effects = undefined;
+      if (this.timelineMedia.get(id) === layer) this.timelineMedia.delete(id);
+      if (this.views.has(view)) this.removeImage(view);
+      if (clip.compositeWithActors && !parent.children.length && this.timelineCompositionScenes.get(clip.order) === parent) {
+        this.timelineCompositionScenes.delete(clip.order);
+        this.timelineCompositionOrders = this.timelineCompositionOrders.filter((order) => order !== clip.order);
+      }
+      texture?.dispose();
+    };
+    try {
+      view.fit = clip.fit;
+      if (texture) {
+        texture.colorSpace = NoColorSpace;
+        texture.needsUpdate = true;
+        view.mesh.material.uniforms.uTexture!.value = texture;
+        view.mesh.material.uniforms.uTextured!.value = 1;
+      } else if (!clip.backdrop && !(await this.source(view, clip.source, signal))) {
+        remove();
+        return () => {};
+      }
+      signal?.throwIfAborted();
+      if (appearance.backdrop || appearance.mask || appearance.blendMode || appearance.colorGrade ||
+        appearance.rasterFilters?.length || appearance.blurRadius ||
+        clip.visualAnimation?.tracks.some(({ channel }) => channel === "blurRadius")) {
+        this.mediaEffects ??= new TimelineMediaEffects(this.renderer, this.renderFullscreen);
+        layer.effects = this.mediaEffects.apply(view.mesh, view.mesh.material, appearance);
+      }
+      this.layoutTimelineMedia(layer);
+      this.opacity(view, stageMediaOpacity(appearance, 0));
+      return remove;
+    } catch (error) {
+      remove();
+      throw error;
+    }
+  }
+
+  get hasTimelineComposition(): boolean {
+    return this.timelineCompositionOrders.length > 0;
+  }
+
+  renderTimelineComposition(target: WebGLRenderTarget, after: number, through: number): void {
+    const previous = this.renderer.getRenderTarget();
+    const autoClear = this.renderer.autoClear;
+    try {
+      this.renderer.autoClear = false;
+      this.renderer.setRenderTarget(target);
+      for (const order of this.timelineCompositionOrders) {
+        if (order > through) break;
+        if (order > after) this.renderer.render(this.timelineCompositionScenes.get(order)!, this.camera);
+      }
+    } finally {
+      this.renderer.autoClear = autoClear;
+      this.renderer.setRenderTarget(previous);
+    }
+  }
+
+  refreshTimelineMedia(id: string): void {
+    const texture = this.timelineMedia.get(id)?.texture;
+    if (texture) texture.needsUpdate = true;
+  }
+
+  updateTimelineMediaAppearance(id: string, seconds: number): void {
+    const layer = this.timelineMedia.get(id);
+    if (!layer) return;
+    if (layer.clip.visualAnimation) {
+      layer.appearance = sampleTimelineMedia(layer.clip, seconds);
+      layer.effects?.update(layer.appearance);
+      this.layoutTimelineMedia(layer);
+    }
+    if (layer.clip.visualAnimation || layer.clip.fadeInSeconds || layer.clip.fadeOutSeconds)
+      this.opacity(layer.view, stageMediaOpacity(layer.appearance, seconds));
+  }
+
+  private layoutTimelineMedia(layer: TimelineMediaView): void {
+    const { view, appearance: clip } = layer;
+    view.rect.set(
+      clip.x * this.viewport.x,
+      clip.y * this.viewport.y,
+      clip.width * this.viewport.x,
+      clip.height * this.viewport.y,
+    );
+    const texture = layer.texture ?? view.lease?.value;
+    if (texture) this.crop(view, texture);
+    else view.crop.set(0, 0, 1, 1);
+    if (clip.flipHorizontal) {
+      view.crop.x += view.crop.z;
+      view.crop.z *= -1;
+    }
+    if (clip.flipVertical) {
+      view.crop.y += view.crop.w;
+      view.crop.w *= -1;
+    }
+    view.transform.identity();
+    if (clip.rotationDegrees) {
+      const radians = clip.rotationDegrees * (Math.PI / 180);
+      const cx = view.rect.x + view.rect.z / 2;
+      const cy = view.rect.y + view.rect.w / 2;
+      view.transform.translate(-cx, -cy).rotate(-radians).translate(cx, cy);
+    }
+  }
   async setFrame(key: string, frame: AdvFrameEntry, value: number, signal?: AbortSignal): Promise<void> {
     const preparation = this.preparingFrames.get(key);
     if (preparation?.frame === frame) {
@@ -532,14 +675,15 @@ export class AdvCanvasPass {
     try { await pending.ready; }
     finally { if (this.preparingFrames.get(key) === pending) this.preparingFrames.delete(key); }
   }
-  playFrameAnimation(key: string, frame: AdvFrameEntry): void {
+  playFrameAnimation(key: string, frame: AdvFrameEntry, window?: NativeTimelineSourceWindow): void {
     const current = this.frames.get(key);
     if (!current || current.disposed) return;
     const layout = current.frame.layout as StoryFrameLayout | undefined;
-    current.elapsed = 0;
+    current.elapsed = window?.offsetSeconds ?? 0;
+    current.timelineRate = window?.playbackRate;
     if (layout && frame.animation) current.frameAnimator = new NativeFrameAnimator(layout, frame.animation);
     else delete current.frameAnimator;
-    if (layout) current.layout = current.frameAnimator?.sample(0) ?? layout;
+    if (layout) current.layout = current.frameAnimator?.sample(current.elapsed) ?? layout;
     current.particles?.selectAnimation(frame.animation?.name, frame.animation?.speed, frame.animation?.loop);
     this.layoutFrame(current);
   }
@@ -970,6 +1114,7 @@ export class AdvCanvasPass {
       if (view.lease) this.crop(view, view.lease.value);
     }
     this.applyVideoLayout();
+    for (const layer of this.timelineMedia.values()) this.layoutTimelineMedia(layer);
     for (const frame of this.frames.values()) this.layoutFrame(frame);
     for (const still of this.stills.values()) this.layoutFrame(still);
   }
@@ -1117,10 +1262,11 @@ export class AdvCanvasPass {
     if (!this.paused && deltaSeconds > 0)
       for (const [key, frame] of this.frames) {
         if (frame.opacity <= 0) continue;
-        frame.elapsed += deltaSeconds * this.frameSpeed;
+        const speed = this.frameSpeed * (frame.timelineRate ?? 1);
+        frame.elapsed += deltaSeconds * speed;
         // AdvFrame.SpeedRate changes Animator.speed; native ParticleSystems
         // keep their simulation clock and sample rate-driven module curves.
-        frame.particles?.update(deltaSeconds, this.frameSpeed);
+        frame.particles?.update(deltaSeconds, speed);
         if (frame.frameAnimator) {
           frame.layout = frame.frameAnimator.sample(frame.elapsed);
           this.layoutFrame(frame);
@@ -1149,6 +1295,7 @@ export class AdvCanvasPass {
   }
 
   private hasCameraContent(): boolean {
+    for (const layer of this.timelineMedia.values()) if (!layer.clip.compositeWithActors && layer.view.mesh.visible) return true;
     if (
       this.video.mesh.visible ||
       this.videoBackground.mesh.visible ||
@@ -1271,6 +1418,15 @@ export class AdvCanvasPass {
     for (const transaction of this.layerTransactions.keys()) this.discardLayerTransaction(transaction);
     this.clearFrame();
     this.clearStills();
+    this.mediaEffects?.dispose();
+    for (const layer of this.timelineMedia.values()) {
+      layer.effects?.dispose();
+      layer.effects = undefined;
+      layer.texture?.dispose();
+    }
+    this.timelineCompositionScenes.clear();
+    this.timelineCompositionOrders = [];
+    this.timelineMedia.clear();
     for (const view of this.views) this.removeImage(view);
     this.videoTexture?.dispose();
     this.cameraTarget?.dispose();

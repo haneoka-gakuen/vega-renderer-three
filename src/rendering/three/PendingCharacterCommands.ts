@@ -1,14 +1,18 @@
 import type { ThreeParameterLoopTimelineEvent } from "../ThreeCharacterModel";
+import type { NativeTimelineSourceWindow } from "@haneoka/vega/renderer-kit";
 
 export interface PendingCharacterLoop {
   readonly name: string;
   readonly fadeSeconds: number;
   readonly atSeconds: number;
+  readonly sourceWindow?: NativeTimelineSourceWindow;
 }
 
 export interface PendingCharacterMotion {
   readonly name: string;
   readonly fadeInSeconds?: number;
+  readonly sourceWindow?: NativeTimelineSourceWindow;
+  readonly queuedAtSeconds?: number;
 }
 
 export interface PendingCharacterExpression {

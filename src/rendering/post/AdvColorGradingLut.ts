@@ -188,7 +188,15 @@ void main() {
   lms *= uColorBalance;
   color = xyzToLinearSrgb(cat02ToXyz(lms));
   float contrast = max(uHueSatCon.z, 0.001);
+#ifdef ADV_LOGC_CONTRAST
+  // ARRI Log C EI1000, with the ACEScc middle-grey contrast pivot.
+  const float a = 5.555556, b = 0.047996, c = 0.244161, d = 0.386036, middleGrey = 0.4135884;
+  vec3 encoded = c * log2(max(a * color + b, vec3(0.0000001))) / log2(10.) + d;
+  encoded = (encoded - middleGrey) * contrast + middleGrey;
+  color = (exp2((encoded - d) * (log2(10.) / c)) - b) / a;
+#else
   color = vec3(0.18) * pow(max(color / 0.18, vec3(0.0)), vec3(contrast));
+#endif
   color *= uColorFilter;
   color = max(color, 0.0);
 
@@ -340,7 +348,8 @@ export class AdvColorGradingLut {
   private lastFingerprint = "";
   private lastState: Readonly<AdvUrpVolumeState> | null = null;
 
-  constructor() {
+  constructor(private readonly contrastSpace: "power" | "logc" = "power") {
+    if (contrastSpace === "logc") this.material.defines.ADV_LOGC_CONTRAST = 1;
     this.target.texture.name = "adv-urp-internal-ldr-lut-16";
     this.target.texture.colorSpace = NoColorSpace;
     this.target.texture.generateMipmaps = false;
@@ -419,6 +428,32 @@ export class AdvColorGradingLut {
     this.uniforms.uLift.value.copy(vector3(lift));
     this.uniforms.uGamma.value.copy(vector3(gamma));
     this.uniforms.uGain.value.copy(vector3(gain));
+    if (this.contrastSpace === "logc") {
+      const lgg = state.liftGammaGain;
+      for (const [key, destination, scale] of [
+        ["lift", this.uniforms.uLift.value, 0.15],
+        ["gamma", this.uniforms.uGamma.value, 0.8],
+        ["gain", this.uniforms.uGain.value, 0.8],
+      ] as const) {
+        const v = advLinearColor(lgg[key]);
+        const luminance = 0.2126729 * v[0] + 0.7151522 * v[1] + 0.072175 * v[2];
+        const channel = (c: number) => {
+          const offset = (c - luminance) * scale + v[3];
+          return key === "lift" ? offset : key === "gamma" ? 1 / Math.max(0.001, 1 + offset) : 1 + offset;
+        };
+        destination.set(channel(v[0]), channel(v[1]), channel(v[2]));
+      }
+      for (const [key, destination] of [
+        ["shadows", this.uniforms.uShadows.value],
+        ["midtones", this.uniforms.uMidtones.value],
+        ["highlights", this.uniforms.uHighlights.value],
+      ] as const) {
+        const range = state.shadowsMidtonesHighlights[key],
+          v = advLinearColor(range),
+          offset = v[3] * (v[3] < 0 ? 1 : 4);
+        destination.set(Math.max(0, v[0] + offset), Math.max(0, v[1] + offset), Math.max(0, v[2] + offset));
+      }
+    }
 
     const [splitShadows, splitHighlights] = prepareAdvSplitToning(
       state.splitToning.shadows,

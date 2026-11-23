@@ -8,6 +8,7 @@ import type {
 } from "../ThreeCharacterModel";
 import type { LipSyncState, RimLightState, StoryCharacterEntry, StoryCharacterItem } from "./StorySceneTypes";
 import type { VoiceMotionSyncInput } from "./VoiceMotionSync";
+import type { PendingCharacterMotion } from "./PendingCharacterCommands";
 
 const DEFAULT_RIM_LIGHT: RimLightState = {
   enabled: false,
@@ -34,7 +35,7 @@ export class StoryCharacter implements StoryCharacterItem {
   lookOriginalX = 0;
   lookOriginalY = 0;
   lookTweenController: AbortController | null = null;
-  pendingPausedMotion: { name: string; fadeInSeconds?: number } | null = null;
+  pendingPausedMotion: PendingCharacterMotion | null = null;
   pendingPausedExpression: { name: string; fadeInSeconds?: number } | null = null;
   /** Motion currently owned by the model, distinct from the pause queue. */
   currentMotionName = "";

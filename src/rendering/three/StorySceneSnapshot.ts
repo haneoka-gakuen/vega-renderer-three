@@ -130,6 +130,14 @@ export interface AdvStorySceneSeekSnapshot extends PortableAdvStorySceneSeekSnap
     readonly cycleSeconds: number;
     readonly vibrato: number;
     readonly randomness: number;
+    readonly timeline?: {
+      readonly seed: number;
+      readonly age: number;
+      readonly rate: number;
+      readonly fade: number;
+      readonly origin: { readonly x: number; readonly y: number };
+      readonly stopping: boolean;
+    };
   };
   readonly fieldRendererState: FieldRendererState;
   readonly postEffect: unknown;

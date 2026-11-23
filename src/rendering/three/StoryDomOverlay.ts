@@ -255,7 +255,7 @@ export class StoryDomOverlay {
     video.preload = "auto";
     video.autoplay = false;
     video.controls = false;
-    video.muted = false;
+    video.muted = typeof info === "object" && info.timelineAudioMuted === true;
     video.volume = 1;
     video.playbackRate = Math.max(0.1, Number(playbackRate) || 1);
     Object.assign(video.style, {

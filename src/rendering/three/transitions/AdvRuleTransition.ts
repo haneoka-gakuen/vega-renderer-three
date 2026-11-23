@@ -1,5 +1,5 @@
 import { Color, Texture } from "three";
-import type { UnityAnimationCurve, UnityAnimationCurveKeyframe } from "@haneoka/vega/renderer-kit";
+import type { NativeTimelineSpan, UnityAnimationCurve, UnityAnimationCurveKeyframe } from "@haneoka/vega/renderer-kit";
 
 const WEIGHTED_IN = 1;
 const WEIGHTED_OUT = 2;
@@ -112,6 +112,7 @@ export interface AdvRuleTransitionPlayOptions {
   readonly curve?: UnityAnimationCurve;
   readonly useGradient: boolean;
   readonly fadeOut: boolean;
+  readonly span?: NativeTimelineSpan;
 }
 
 interface ActiveTransition {
@@ -120,6 +121,7 @@ interface ActiveTransition {
   readonly startValue: number;
   readonly endValue: number;
   readonly fadeOut: boolean;
+  readonly span?: NativeTimelineSpan;
   readonly resolve: () => void;
   current: number;
   completeOnNextUpdate: boolean;
@@ -183,6 +185,7 @@ export class AdvRuleTransitionController {
             startValue: active.startValue,
             endValue: active.endValue,
             fadeOut: active.fadeOut,
+            ...(active.span ? { span: active.span } : {}),
             current: active.current,
             completeOnNextUpdate: active.completeOnNextUpdate,
           }
@@ -228,11 +231,14 @@ export class AdvRuleTransitionController {
     this.visible = true;
     const startValue = options.fadeOut ? RULE_TRANSITION_FROM_VALUE : RULE_TRANSITION_TO_VALUE;
     const endValue = options.fadeOut ? RULE_TRANSITION_TO_VALUE : RULE_TRANSITION_FROM_VALUE;
-    this.value = startValue;
+    const span = options.span;
+    const valueAt = (phase: number) =>
+      startValue + (endValue - startValue) * evaluateUnityAnimationCurve(options.curve, phase);
+    this.value = span ? valueAt(span.from) : startValue;
     const duration = Math.max(0, finite(options.duration));
     if (duration <= 0) {
-      this.value = endValue;
-      if (!options.fadeOut) this.visible = false;
+      this.value = span ? valueAt(span.to) : endValue;
+      if (!options.fadeOut && (!span || span.to >= 1)) this.visible = false;
       return Promise.resolve();
     }
     return new Promise<void>((resolve) => {
@@ -242,6 +248,7 @@ export class AdvRuleTransitionController {
         startValue,
         endValue,
         fadeOut: options.fadeOut,
+        ...(span ? { span } : {}),
         resolve,
         current: 0,
         completeOnNextUpdate: false,
@@ -252,6 +259,18 @@ export class AdvRuleTransitionController {
   update(deltaSeconds: number): void {
     const active = this.active;
     if (!active) return;
+    if (active.span) {
+      active.current = Math.min(active.duration, active.current + Math.max(0, finite(deltaSeconds)));
+      const phase = active.span.from + (active.span.to - active.span.from) * (active.current / active.duration);
+      this.value =
+        active.startValue + (active.endValue - active.startValue) * evaluateUnityAnimationCurve(active.curve, phase);
+      if (active.current >= active.duration) {
+        if (!active.fadeOut && active.span.to >= 1) this.visible = false;
+        this.active = null;
+        active.resolve();
+      }
+      return;
+    }
     if (active.completeOnNextUpdate) {
       this.value = active.endValue;
       if (!active.fadeOut) this.visible = false;

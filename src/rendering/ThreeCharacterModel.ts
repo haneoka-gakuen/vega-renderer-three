@@ -1,10 +1,20 @@
-import type { AdvVoicePcmSnapshot, StoryCharacterRendererModel } from "@haneoka/vega/renderer-kit";
+import type {
+  AdvVoicePcmSnapshot,
+  NativeTimelineSourceWindow,
+  StoryCharacterRendererModel,
+} from "@haneoka/vega/renderer-kit";
 import type { Matrix4 } from "three";
 
 export type ThreeCharacterMotionSyncStatus = "unconfigured" | "loading" | "ready" | "failed" | "released";
 
 export type ThreeParameterLoopTimelineEvent =
-  | { readonly kind: "loop"; readonly name: string; readonly fadeSeconds: number; readonly atSeconds: number }
+  | {
+      readonly kind: "loop";
+      readonly name: string;
+      readonly fadeSeconds: number;
+      readonly atSeconds: number;
+      readonly sourceWindow?: NativeTimelineSourceWindow;
+    }
   | { readonly kind: "pause"; readonly paused: boolean; readonly atSeconds: number }
   | { readonly kind: "speed"; readonly rate: number; readonly atSeconds: number }
   | { readonly kind: "show"; readonly atSeconds: number };
@@ -138,9 +148,9 @@ export interface ThreeStoryCharacterModel extends StoryCharacterRendererModel {
    * current pose until stopParameterLoopMotion. Unsupported formats return
    * `false` and leave playback untouched.
    */
-  playParameterLoopMotion?(name: string, fadeInSeconds?: number): boolean;
+  playParameterLoopMotion?(name: string, fadeInSeconds?: number, sourceWindow?: NativeTimelineSourceWindow): boolean;
   /** Ends a parameter loop started by playParameterLoopMotion, easing its parameters home over the clip's fade-out. */
-  stopParameterLoopMotion?(fadeSeconds?: number): void;
+  stopParameterLoopMotion?(fadeSeconds?: number, sourceWindow?: NativeTimelineSourceWindow): void;
   /**
    * Opcode 69: stops auto eye blink (the running cycle completes so the eyes
    * settle open) or resumes it. Models without auto blink ignore this.
