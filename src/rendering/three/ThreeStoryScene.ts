@@ -218,6 +218,9 @@ interface CommandVolumeState {
 }
 
 interface CommandEffectState {
+  readonly sourceWindow?: NativeTimelineSourceWindow;
+  elapsedSeconds: number;
+  expired?: boolean;
   readonly key: string;
   readonly effect: AdvEffectEntry;
   readonly atOnce: boolean;
@@ -399,6 +402,7 @@ export const VEGA_THREE_RENDERER_ID = "vega-three-webgl2" as const;
 export const LEGACY_HANEOKA_THREE_RENDERER_ID = "haneoka-three-webgl2" as const;
 
 export interface ThreeRendererEffectTarget {
+  readonly sourceWindow?: NativeTimelineSourceWindow;
   readonly key: string;
   readonly route: AdvEffectRoute;
   readonly scene: Scene;
@@ -2923,7 +2927,22 @@ export class ThreeStoryScene implements StorySceneBackend {
         this.recordCharacterFrameFailure(item, "update", error, timeSeconds);
       }
     }
-    this.runSceneUpdateSubsystem("command effects", timeSeconds, () => this.commandEffects.update(deltaSeconds));
+    this.runSceneUpdateSubsystem("command effects", timeSeconds, () => {
+      this.commandEffects.update(deltaSeconds);
+      for (const state of this.commandEffectStates.values()) {
+        if (state.expired) continue;
+        state.elapsedSeconds += deltaSeconds * state.simulationSpeed;
+        const limit = state.sourceWindow?.durationSeconds;
+        if (!limit || state.elapsedSeconds < limit) continue;
+        // Keep the toggle occupied until its authored stop arrives.
+        this.commandEffects.stop(state.key, true);
+        this.stopRendererExtensionEffect(state.key, "timeline cut");
+        state.expired = true;
+        this.commandEffectStates.set(state.key, state);
+        if (this.state.effects) delete (this.state.effects as Record<string, unknown>)[state.key];
+        if (this.state.effect === state.effect) this.state.effect = null;
+      }
+    });
     this.runSceneUpdateSubsystem("stage effects", timeSeconds, () =>
       this.stageEffects.update(deltaSeconds * this.playbackSpeedRate),
     );
@@ -7578,7 +7597,8 @@ export class ThreeStoryScene implements StorySceneBackend {
       scene: targetScene,
       anchor,
       atOnce: state.atOnce,
-      simulationSpeed: state.simulationSpeed,
+      simulationSpeed: state.simulationSpeed * (state.sourceWindow?.playbackRate ?? 1),
+      ...(state.sourceWindow ? { sourceWindow: state.sourceWindow } : {}),
     });
     const registry = this.context.rendererExtensions;
     if (!registry) {
@@ -7639,10 +7659,11 @@ export class ThreeStoryScene implements StorySceneBackend {
       targetName?: string;
       canvasLayers?: readonly unknown[];
       sourceWindow?: NativeTimelineSourceWindow;
+      expired?: boolean;
     } = {},
   ): Promise<void> {
     const key = firstString(options.targetName, effect?.name, "adv-command-effect");
-    if (this.commandEffects.isPlaying(key) || this.rendererExtensionEffects.has(key)) {
+    if (this.isCommandEffectPlaying(key)) {
       this.commandEffects.stop(key, Boolean(options.atOnce));
       this.stopRendererExtensionEffect(key, "command stop");
       this.commandEffectStates.delete(key);
@@ -7651,6 +7672,8 @@ export class ThreeStoryScene implements StorySceneBackend {
     if (!effect) return;
     const route = resolveAdvEffectRoute(options.canvasLayers, options.positionType);
     const state: CommandEffectState = {
+      elapsedSeconds: 0,
+      ...(options.sourceWindow ? { sourceWindow: options.sourceWindow } : {}),
       key,
       effect,
       atOnce: Boolean(options.atOnce),
@@ -7660,6 +7683,10 @@ export class ThreeStoryScene implements StorySceneBackend {
       canvasLayers: [...(options.canvasLayers || [])],
     };
     this.commandEffectStates.set(key, state);
+    if (options.expired) {
+      state.expired = true;
+      return;
+    }
     const contribution = this.effectContribution(effect);
     if (contribution) {
       await this.playRendererExtensionEffect(contribution, effect, state, route);
@@ -7689,7 +7716,7 @@ export class ThreeStoryScene implements StorySceneBackend {
   }
 
   isCommandEffectPlaying(key: string): boolean {
-    return this.commandEffects.isPlaying(key) || this.rendererExtensionEffects.has(key);
+    return this.commandEffectStates.get(key)?.expired === true || this.commandEffects.isPlaying(key) || this.rendererExtensionEffects.has(key);
   }
 
   stopCommandEffects(): void {
@@ -7869,9 +7896,14 @@ export class ThreeStoryScene implements StorySceneBackend {
         enabled: child.enabled,
       })),
       commandEffects: [...this.commandEffectStates.values()]
-        .filter((entry) => this.commandEffects.isPlaying(entry.key))
-        .map((entry) => ({
+        .filter((entry) => this.isCommandEffectPlaying(entry.key))
+        .map(({ elapsedSeconds, ...entry }) => ({
           ...entry,
+          sourceWindow: {
+            offsetSeconds: (entry.sourceWindow?.offsetSeconds ?? 0) + elapsedSeconds * (entry.sourceWindow?.playbackRate ?? 1),
+            durationSeconds: Math.max(0, (entry.sourceWindow?.durationSeconds ?? 0) - elapsedSeconds),
+            playbackRate: entry.sourceWindow?.playbackRate ?? 1,
+          },
           canvasLayers: [...entry.canvasLayers],
         })),
       effect: this.state.effect,
@@ -8198,7 +8230,12 @@ export class ThreeStoryScene implements StorySceneBackend {
       await this.stageEffects.waitForPending();
       if (signal?.aborted || this.destroyed) return;
       for (const entry of snapshot.commandEffects) {
+        if (entry.expired) {
+          this.commandEffectStates.set(entry.key, { ...entry, elapsedSeconds: 0 });
+          continue;
+        }
         await this.playCommandEffect(entry.effect, {
+          sourceWindow: entry.sourceWindow,
           atOnce: entry.atOnce,
           simulationSpeed: entry.simulationSpeed,
           positionType: entry.positionType,

@@ -148,6 +148,8 @@ export interface AdvStorySceneSeekSnapshot extends PortableAdvStorySceneSeekSnap
     readonly enabled: boolean;
   }[];
   readonly commandEffects: readonly {
+    readonly sourceWindow?: import("@haneoka/vega/renderer-kit").NativeTimelineSourceWindow;
+    readonly expired?: boolean;
     readonly key: string;
     readonly effect: AdvEffectEntry;
     readonly atOnce: boolean;
