@@ -1114,14 +1114,7 @@ export class ThreeStoryScene implements StorySceneBackend {
     const limit = this.frameRateLimit ?? this.runtime.targetFrameRate;
     const displayRate = 1000 / this.displayFrameMs;
     const targetFps = limit === 0 ? displayRate : Math.min(limit, displayRate);
-    if (this.adaptiveRenderQuality.targetFrameMs === 1000 / Math.max(30, targetFps)) return;
-    this.adaptiveRenderQuality = new AdaptiveRenderQuality({
-      enabled: this.adaptiveRenderQuality.enabled,
-      initialScale: this.adaptiveRenderQuality.scale,
-      minScale: this.adaptiveRenderQuality.minScale,
-      maxScale: this.adaptiveRenderQuality.maxScale,
-      targetFps,
-    });
+    this.adaptiveRenderQuality.setTargetFps(targetFps);
   }
   private sampleDisplayFrameInterval(elapsedMs: number): void {
     if (elapsedMs <= 0 || elapsedMs > 100) return;
@@ -1298,6 +1291,7 @@ export class ThreeStoryScene implements StorySceneBackend {
   private stageCaptureGeneration = 0;
   private deterministicReplayActive = false;
   private contextLost = false;
+  private softwareRendering = false;
   private contextRestoreGeneration = 0;
   private contextRestoreController: ContextRestoreController | null = null;
   private seekIndexCompilationActive = false;
@@ -1541,6 +1535,10 @@ export class ThreeStoryScene implements StorySceneBackend {
       stencil: false,
     });
     if (!context) throw new Error("The Three story player requires WebGL2");
+    const driver = context.getExtension("WEBGL_debug_renderer_info");
+    this.softwareRendering = /SwiftShader|llvmpipe|softpipe|Microsoft Basic Render/iu.test(
+      String(context.getParameter(driver?.UNMASKED_RENDERER_WEBGL ?? context.RENDERER)),
+    );
     const fieldTargetFormat = detectAdvFieldTargetFormat(context);
     canvas.dataset.advFieldTargetFormat = fieldTargetFormat.precision;
     this.renderer = new WebGLRenderer({ canvas, context, antialias: false, alpha: true });
@@ -2151,7 +2149,12 @@ export class ThreeStoryScene implements StorySceneBackend {
         );
     const pixelCountMax = Math.max(1, finite(this.runtime.rendererPixelCountMax, 10_000_000));
     const pixelLimitedDpr = Math.sqrt(pixelCountMax / Math.max(1, width * height));
-    const dpr = Math.max(0.5, Math.min(requestedDpr, pixelLimitedDpr));
+    // Software rasterization is fill-rate bound. Leave offline output and fixed-size captures alone.
+    const adaptiveSoftware = this.softwareRendering && this.adaptiveRenderQuality.enabled && !this.videoCaptureSize;
+    const limit = adaptiveSoftware
+      ? Math.min(pixelLimitedDpr, Math.sqrt((1280 * 720) / (width * height)) * this.adaptiveRenderQuality.scale)
+      : pixelLimitedDpr;
+    const dpr = Math.max(adaptiveSoftware ? 0.25 : 0.5, Math.min(requestedDpr, limit));
     const previousFramebufferWidth = this.pipeline.framebufferWidth;
     const previousFramebufferHeight = this.pipeline.framebufferHeight;
     const previousCameraAspect = this.camera.aspect;
@@ -5477,7 +5480,8 @@ export class ThreeStoryScene implements StorySceneBackend {
     if (activeLoop) {
       item.parameterLoopName = activeLoop.name;
       this.invokeCharacterModel(item, "prime parameter loop", undefined, (model) => {
-        if (activeLoop.name) model.playParameterLoopMotion?.(activeLoop.name, activeLoop.fadeSeconds, activeLoop.sourceWindow);
+        if (activeLoop.name)
+          model.playParameterLoopMotion?.(activeLoop.name, activeLoop.fadeSeconds, activeLoop.sourceWindow);
         else model.stopParameterLoopMotion?.(activeLoop.fadeSeconds, activeLoop.sourceWindow);
       });
     }
@@ -6072,10 +6076,19 @@ export class ThreeStoryScene implements StorySceneBackend {
   }
 
   playParameterLoopForTarget(
-    target: string, motionName: string, fadeIn = 0, expectedIdentity?: string, sourceWindow?: NativeTimelineSourceWindow,
+    target: string,
+    motionName: string,
+    fadeIn = 0,
+    expectedIdentity?: string,
+    sourceWindow?: NativeTimelineSourceWindow,
   ): void {
-    const event = { kind: "loop" as const, name: motionName, fadeSeconds: fadeIn, atSeconds: this.authoredSeconds(),
-      ...(sourceWindow ? { sourceWindow } : {}) };
+    const event = {
+      kind: "loop" as const,
+      name: motionName,
+      fadeSeconds: fadeIn,
+      atSeconds: this.authoredSeconds(),
+      ...(sourceWindow ? { sourceWindow } : {}),
+    };
     if (this.seekIndexCompilationActive) {
       const logical = this.logicalCharacterByTarget(target, expectedIdentity);
       if (!logical || !logical.visible || !this.hasCharacterPresentationResource(logical.entry, "motions", motionName))
@@ -6118,10 +6131,18 @@ export class ThreeStoryScene implements StorySceneBackend {
   }
 
   stopParameterLoopForTarget(
-    target: string, fadeOut?: number, expectedIdentity?: string, sourceWindow?: NativeTimelineSourceWindow,
+    target: string,
+    fadeOut?: number,
+    expectedIdentity?: string,
+    sourceWindow?: NativeTimelineSourceWindow,
   ): void {
-    const event = { kind: "loop" as const, name: "", fadeSeconds: fadeOut ?? 0, atSeconds: this.authoredSeconds(),
-      ...(sourceWindow ? { sourceWindow } : {}) };
+    const event = {
+      kind: "loop" as const,
+      name: "",
+      fadeSeconds: fadeOut ?? 0,
+      atSeconds: this.authoredSeconds(),
+      ...(sourceWindow ? { sourceWindow } : {}),
+    };
     if (this.seekIndexCompilationActive) {
       const logical = this.logicalCharacterByTarget(target, expectedIdentity);
       if (!logical) return;
@@ -6836,10 +6857,9 @@ export class ThreeStoryScene implements StorySceneBackend {
         simulationSpeed: rate,
         initialSeconds: (sourceWindow?.offsetSeconds ?? 0) / rate,
       });
-      void (this.frameCaptureContext ? this.frameCaptureContext.hold(operation) : operation)
-        .catch((error) => {
-          if (!this.state.error) this.state.error = error instanceof Error ? error.message : String(error);
-        });
+      void (this.frameCaptureContext ? this.frameCaptureContext.hold(operation) : operation).catch((error) => {
+        if (!this.state.error) this.state.error = error instanceof Error ? error.message : String(error);
+      });
     });
   }
 
@@ -7716,7 +7736,11 @@ export class ThreeStoryScene implements StorySceneBackend {
   }
 
   isCommandEffectPlaying(key: string): boolean {
-    return this.commandEffectStates.get(key)?.expired === true || this.commandEffects.isPlaying(key) || this.rendererExtensionEffects.has(key);
+    return (
+      this.commandEffectStates.get(key)?.expired === true ||
+      this.commandEffects.isPlaying(key) ||
+      this.rendererExtensionEffects.has(key)
+    );
   }
 
   stopCommandEffects(): void {
@@ -7900,7 +7924,8 @@ export class ThreeStoryScene implements StorySceneBackend {
         .map(({ elapsedSeconds, ...entry }) => ({
           ...entry,
           sourceWindow: {
-            offsetSeconds: (entry.sourceWindow?.offsetSeconds ?? 0) + elapsedSeconds * (entry.sourceWindow?.playbackRate ?? 1),
+            offsetSeconds:
+              (entry.sourceWindow?.offsetSeconds ?? 0) + elapsedSeconds * (entry.sourceWindow?.playbackRate ?? 1),
             durationSeconds: Math.max(0, (entry.sourceWindow?.durationSeconds ?? 0) - elapsedSeconds),
             playbackRate: entry.sourceWindow?.playbackRate ?? 1,
           },

@@ -1,5 +1,5 @@
 const MAX_REQUEST_ANIMATION_FRAME_DELTA_SECONDS = 0.1;
-const FRAME_INTERVAL_EPSILON_SECONDS = 1e-8;
+const FRAME_INTERVAL_EPSILON_SECONDS = 0.0001;
 
 function finite(value: number, fallback: number): number {
   return Number.isFinite(value) ? value : fallback;
@@ -35,11 +35,12 @@ export class UnityTargetFrameClock {
     this.updateElapsedSeconds += elapsed;
     if (this.scheduleRemainderSeconds + FRAME_INTERVAL_EPSILON_SECONDS < interval) return null;
 
-    // The epsilon can admit a value a few ulps below the interval. Treat that
-    // as a consumed interval instead of `%` retaining an almost-full budget
-    // and scheduling another update on the very next high-refresh callback.
-    this.scheduleRemainderSeconds =
-      this.scheduleRemainderSeconds >= interval ? this.scheduleRemainderSeconds % interval : 0;
+    // Keep a bounded scheduling credit after a late display callback. Never replay
+    // simulation time or submit multiple images on the same refresh.
+    this.scheduleRemainderSeconds = Math.min(
+      MAX_REQUEST_ANIMATION_FRAME_DELTA_SECONDS,
+      this.scheduleRemainderSeconds - interval,
+    );
     const updateDelta = this.updateElapsedSeconds;
     this.updateElapsedSeconds = 0;
     return updateDelta;
