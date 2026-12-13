@@ -979,6 +979,75 @@ export class ThreeStoryScene implements StorySceneBackend {
         this.screenFilterRunner.render(adjustment, texture, resolution, bounds);
     }
   }
+  async createActorAudition(target: string, signal: AbortSignal) {
+    const item = this.characterItems.get(target);
+    if (!item) throw new Error("Character is not on stage");
+    const clone = await this.createCharacterModel(target, item.entry, signal);
+    if (!clone) throw new Error("Character preview is unavailable");
+    const dispose = () => this.disposeCharacterModelSafely(clone, "actor preview closed", target);
+    try {
+      signal.throwIfAborted();
+      await this.configureModelMultiplyTexture(clone, this.stageMultiplyTextureVersion);
+      clone.setPaused(false);
+    } catch (error) {
+      await dispose();
+      throw error;
+    }
+    return {
+      prepare: async (kind: "Motion" | "Expression", name: string) => {
+        const motion = kind === "Motion" ? name : item.currentMotionName || item.entry.profile?.defaultMotionName;
+        const face = kind === "Expression" ? name : item.activeExpressionName || item.entry.profile?.defaultExpressionName;
+        if (motion && await clone.prepareMotion(motion)) clone.playMotion(motion, 0);
+        if (face && await clone.prepareExpression(face)) clone.playExpression(face, 0);
+      },
+      render: async (delta: number, capture: () => Promise<HTMLCanvasElement>) => {
+        if (this.characterItems.get(target) !== item) throw new Error("Character is not on stage");
+        const original = item.model;
+        const steps = Math.max(1, Math.ceil(delta * 60));
+        const parameters = this.characterParameterFrame(item);
+        for (let i = 0; i < steps; i++) clone.update(delta / steps, parameters);
+        item.model = clone;
+        try {
+          return await capture();
+        } finally {
+          item.model = original;
+        }
+      },
+      dispose,
+    };
+  }
+
+  previewActors() {
+    const reference = this.coordinateReference();
+    const rotation = unityEulerDegrees(reference.rotation ?? { x: 0, y: 0, z: 0 }, new Quaternion());
+    const right = new Vector3(1, 0, 0).applyQuaternion(rotation);
+    const up = new Vector3(0, 1, 0).applyQuaternion(rotation);
+    const project = (point: Vector3) => {
+      point.applyMatrix4(this.scene.matrixWorld).project(this.camera);
+      return { x: (point.x + 1) / 2, y: (1 - point.y) / 2 };
+    };
+    const inverse = this.scene.matrixWorld.clone().invert();
+    return [...this.characterItems].flatMap(([target, item]) => {
+      if (!this.isCharacterShowing(target)) return [];
+      const bounds = this.screenFilterBounds(target, 1, 1);
+      if (!bounds || bounds.width <= 0 || bounds.height <= 0) return [];
+      const center = new Vector3().setFromMatrixPosition(item.node.matrixWorld).applyMatrix4(inverse);
+      const origin = project(center.clone());
+      const u = project(center.clone().addScaledVector(right, 0.01));
+      const v = project(center.clone().addScaledVector(up, 0.01));
+      const unit = scenePlaneSize(reference, this.coordinateDepth(target)).height / reference.height;
+      const pose = this.readScreenTransform(target)?.current;
+      return [{
+        target, left: bounds.x, top: 1 - bounds.y - bounds.height, width: bounds.width, height: bounds.height,
+        pivotX: origin.x, pivotY: origin.y,
+        xx: (u.x - origin.x) * 100 * unit, xy: (u.y - origin.y) * 100 * unit,
+        yx: (origin.x - v.x) * 100 * unit, yy: (origin.y - v.y) * 100 * unit,
+        x: pose?.x ?? 0, y: pose?.y ?? 0, rotation: pose?.rotation ?? 0,
+        scaleX: pose?.scaleX ?? 1, scaleY: pose?.scaleY ?? 1,
+      }];
+    });
+  }
+
   private screenFilterBounds(target: string, width: number, height: number): ScreenFilterBounds | undefined {
     if (target === "stage-main") return undefined;
     const item = this.characterItems.get(target);
