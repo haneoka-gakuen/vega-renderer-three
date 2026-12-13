@@ -1274,6 +1274,8 @@ export class ThreeStoryScene implements StorySceneBackend {
   private readonly commandUiScene = new Scene();
   private readonly commandCharacterScenes = new Map<number, Scene>();
   private readonly stageParticleKeys = new Set<string>();
+  private stageParticleWindow?: NativeTimelineSourceWindow;
+  private stageParticleElapsed = 0;
   private readonly ruleTransition = new AdvRuleTransitionController();
   private ruleTransitionTextureLease: SharedTextureLease<Texture> | null = null;
   private ruleTransitionSource = "";
@@ -3015,9 +3017,17 @@ export class ThreeStoryScene implements StorySceneBackend {
         if (this.state.effect === state.effect) this.state.effect = null;
       }
     });
-    this.runSceneUpdateSubsystem("stage effects", timeSeconds, () =>
-      this.stageEffects.update(deltaSeconds * this.playbackSpeedRate),
-    );
+    this.runSceneUpdateSubsystem("stage effects", timeSeconds, () => {
+      const step = deltaSeconds * this.playbackSpeedRate;
+      this.stageEffects.update(step);
+      this.stageParticleElapsed += step;
+      if (this.stageParticleWindow && this.stageParticleElapsed >= this.stageParticleWindow.durationSeconds &&
+          this.stageParticleKeys.size) {
+        for (const key of this.stageParticleKeys) this.stageEffects.stop(key, true);
+        this.stageParticleKeys.clear();
+        this.state.stageParticleEffects = null;
+      }
+    });
     this.runSceneUpdateSubsystem("video state", timeSeconds, () => {
       const video = this.overlay?.videoElement;
       if (!video) return;
@@ -6900,6 +6910,8 @@ export class ThreeStoryScene implements StorySceneBackend {
   }
 
   changeStageParticleEffects(index = 0, sourceWindow?: NativeTimelineSourceWindow): void {
+    this.stageParticleWindow = sourceWindow;
+    this.stageParticleElapsed = 0;
     const stage = record(this.state.stage);
     const groups = Array.isArray(stage.particleEffectGroups)
       ? stage.particleEffectGroups
@@ -6910,7 +6922,8 @@ export class ThreeStoryScene implements StorySceneBackend {
     this.stageParticleKeys.clear();
     const requestedIndex = Math.trunc(finite(index));
     const selected =
-      this.qualityConfig.isStageParticleEffectEnabled() && requestedIndex >= 0 && requestedIndex < groups.length
+      this.qualityConfig.isStageParticleEffectEnabled() && sourceWindow?.durationSeconds !== 0 &&
+        requestedIndex >= 0 && requestedIndex < groups.length
         ? (groups[requestedIndex] ?? null)
         : null;
     this.state.stageParticleEffects = selected;
@@ -7970,6 +7983,11 @@ export class ThreeStoryScene implements StorySceneBackend {
         state: entry.controller.snapshot(),
       })),
       stageEnv: clonePlain(this.state.stageEnv),
+      ...(this.stageParticleWindow ? { stageParticleWindow: {
+        offsetSeconds: this.stageParticleWindow.offsetSeconds + this.stageParticleElapsed * this.stageParticleWindow.playbackRate,
+        durationSeconds: Math.max(0, this.stageParticleWindow.durationSeconds - this.stageParticleElapsed),
+        playbackRate: this.stageParticleWindow.playbackRate,
+      } } : {}),
       stageOffsets: [...this.stageOffsets.entries()].map(([key, value]) => [key, { ...value }] as const),
       cameraState: clonePlain(this.cameraState),
       cameraShake: {
@@ -8130,7 +8148,7 @@ export class ThreeStoryScene implements StorySceneBackend {
         this.screenFilter(entry.target)?.controller.restore(entry.state);
       this.applyStageEnv(stageEnv.focusPosition);
       this.applyStageLight(stageEnv.light);
-      this.changeStageParticleEffects(stageEnv.effect);
+      this.changeStageParticleEffects(stageEnv.effect, snapshot.stageParticleWindow);
       this.applyStagePostEffect(stageEnv.postEffect);
       this.state.stageEnv = clonePlain(stageEnv);
 

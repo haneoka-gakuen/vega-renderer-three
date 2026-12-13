@@ -122,6 +122,7 @@ export interface AdvStorySceneSeekSnapshot extends PortableAdvStorySceneSeekSnap
   readonly screenEffects?: readonly StoryScreenEffectSnapshot[];
   readonly screenFilterState?: readonly { readonly target: string; readonly state: unknown }[];
   readonly stageEnv: AdvPlayerState["stageEnv"];
+  readonly stageParticleWindow?: import("@haneoka/vega/renderer-kit").NativeTimelineSourceWindow;
   readonly stageOffsets: readonly (readonly [number, Vec3])[];
   readonly cameraState: StoryCameraState;
   readonly cameraShake: {
